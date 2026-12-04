@@ -1,0 +1,30 @@
+# Sensitive / private material (never commit)
+*.key
+*.pem
+*.pk8
+*.crt
+*.cer
+*.x509
+*.p12
+*.jks
+keys/
+secrets/
+
+# Build outputs & large artifacts
+out/
+dist/
+tmp/
+work/
+*.img
+*.zip
+*.zip.sig
+*.ko
+*.tar
+*.tar.*
+*.zst
+SHA256SUMS.txt
+
+# OS / editor noise
+.DS_Store
+*.swp
+__pycache__/

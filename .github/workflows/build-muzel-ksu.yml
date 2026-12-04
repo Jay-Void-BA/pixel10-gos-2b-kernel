@@ -1,0 +1,213 @@
+name: Build Pixel 10 (muzel) GrapheneOS 6.18 Kernel + KernelSU LKM
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_pixel_tag:
+        description: "GrapheneOS/kernel_pixel exact release tag"
+        required: true
+        default: "2026113000"
+        type: string
+      kernel_pixel_sha:
+        description: "Expected 40-char Commit SHA for kernel_pixel_tag"
+        required: true
+        default: "d31fb380a0627471bcf0d90baa8a20e136159800"
+        type: string
+      ksu_sha:
+        description: "Pinned 40-char Commit SHA for tiann/KernelSU"
+        required: true
+        default: "4fa3fc726a2f21a62c6a13601027ec32bdc2ff57"
+        type: string
+      ksu_version:
+        description: "Static KSU_VERSION (30000 + commit count at ksu_sha)"
+        required: true
+        default: "32747"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-muzel-ksu-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-muzel-ksu:
+    name: Build muzel 6.18 + KernelSU LKM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout CI repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Deep disk cleanup for Kleaf build
+        run: |
+          set -euo pipefail
+          echo "=== Disk before cleanup ==="
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/local/share/chromium \
+            /usr/local/graalvm \
+            /usr/local/.ghcup \
+            /usr/share/swift \
+            /usr/local/julia* \
+            /usr/local/aws-cli \
+            /usr/local/aws-sam-cli || true
+          sudo docker system prune -af --volumes 2>/dev/null || true
+          sudo apt-get clean
+          echo "=== Disk after cleanup ==="
+          df -h
+
+      - name: Install host tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            repo \
+            rsync \
+            lz4 \
+            zstd \
+            cpio \
+            kmod \
+            openssl \
+            bc \
+            bison \
+            flex \
+            libssl-dev \
+            libelf-dev \
+            ca-certificates \
+            git \
+            python3
+          git config --global user.name "Kernel Builder"
+          git config --global user.email "builder@localhost"
+          git config --global color.ui false
+          repo --version
+
+      - name: Fetch GrapheneOS/kernel_pixel at exact pinned tag and SHA
+        env:
+          KERNEL_PIXEL_TAG: ${{ inputs.kernel_pixel_tag }}
+          KERNEL_PIXEL_SHA: ${{ inputs.kernel_pixel_sha }}
+        run: |
+          set -euo pipefail
+          WORK_DIR="${RUNNER_TEMP}/work"
+          mkdir -p "${WORK_DIR}/kernel_pixel"
+          cd "${WORK_DIR}/kernel_pixel"
+          git init -q
+          git remote add origin https://github.com/GrapheneOS/kernel_pixel.git
+          git fetch --depth=1 origin "refs/tags/${KERNEL_PIXEL_TAG}"
+          git checkout -q FETCH_HEAD
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          echo "kernel_pixel HEAD: ${ACTUAL_SHA}"
+          if [[ "${ACTUAL_SHA}" != "${KERNEL_PIXEL_SHA}" ]]; then
+            echo "ERROR: kernel_pixel SHA mismatch! expected=${KERNEL_PIXEL_SHA}, actual=${ACTUAL_SHA}" >&2
+            exit 1
+          fi
+
+      - name: Sync Kleaf dependencies with repo sync -j4 (HTTP 429 safe)
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/work/kernel_pixel"
+          repo init --standalone-manifest \
+            -u "file://${PWD}/aosp_manifest.xml" \
+            --groups=dependencies \
+            --partial-clone
+          for attempt in 1 2 3; do
+            echo "=== repo sync attempt ${attempt} (-j4) ==="
+            if repo sync -j4 --current-branch --no-tags --force-sync --no-clone-bundle; then
+              break
+            fi
+            if [[ "${attempt}" -eq 3 ]]; then
+              echo "ERROR: repo sync failed after 3 attempts" >&2
+              exit 1
+            fi
+            sleep 30
+          done
+          echo "common HEAD: $(git -C common rev-parse HEAD)"
+          echo "build/kernel HEAD: $(git -C build/kernel rev-parse HEAD)"
+          df -h
+
+      - name: Fetch tiann/KernelSU at exact pinned SHA and integrate in-tree
+        env:
+          KSU_SHA: ${{ inputs.ksu_sha }}
+          KSU_VERSION: ${{ inputs.ksu_version }}
+        run: |
+          set -euo pipefail
+          WORK_DIR="${RUNNER_TEMP}/work"
+          mkdir -p "${WORK_DIR}/KernelSU"
+          cd "${WORK_DIR}/KernelSU"
+          git init -q
+          git remote add origin https://github.com/tiann/KernelSU.git
+          git fetch --depth=1 origin "${KSU_SHA}"
+          git checkout -q FETCH_HEAD
+          ACTUAL_KSU_SHA="$(git rev-parse HEAD)"
+          echo "KernelSU HEAD: ${ACTUAL_KSU_SHA}"
+          if [[ "${ACTUAL_KSU_SHA}" != "${KSU_SHA}" ]]; then
+            echo "ERROR: KernelSU SHA mismatch! expected=${KSU_SHA}, actual=${ACTUAL_KSU_SHA}" >&2
+            exit 1
+          fi
+          chmod +x "${GITHUB_WORKSPACE}/scripts/integrate_ksu.sh"
+          "${GITHUB_WORKSPACE}/scripts/integrate_ksu.sh" \
+            "${WORK_DIR}/kernel_pixel" \
+            "${WORK_DIR}/KernelSU" \
+            "${KSU_VERSION}"
+          # Reclaim standalone KernelSU checkout before heavy Bazel build
+          rm -rf "${WORK_DIR}/KernelSU"
+
+      - name: Build Pixel 10 (muzel) 6.18 kernel and signed modules via Kleaf
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/work/kernel_pixel"
+          ./build_muzel.sh \
+            --notrim \
+            --nokmi_symbol_list_strict_mode \
+            --nokmi_symbol_list_violations_check
+          df -h
+
+      - name: Verify hardening, kernelsu.ko signature tail, and package outputs
+        env:
+          KSU_VERSION: ${{ inputs.ksu_version }}
+        run: |
+          set -euo pipefail
+          chmod +x "${GITHUB_WORKSPACE}/scripts/verify_and_package.sh"
+          "${GITHUB_WORKSPACE}/scripts/verify_and_package.sh" \
+            "${RUNNER_TEMP}/work/kernel_pixel" \
+            "${RUNNER_TEMP}/artifacts" \
+            "${KSU_VERSION}"
+
+      - name: Publish build summary
+        env:
+          KERNEL_PIXEL_TAG: ${{ inputs.kernel_pixel_tag }}
+          KERNEL_PIXEL_SHA: ${{ inputs.kernel_pixel_sha }}
+          KSU_SHA: ${{ inputs.ksu_sha }}
+          KSU_VERSION: ${{ inputs.ksu_version }}
+        run: |
+          {
+            echo "## Pixel 10 (\`muzel\`) 6.18 + KernelSU LKM Build Summary"
+            echo ""
+            echo "- \`GrapheneOS/kernel_pixel\`: \`${KERNEL_PIXEL_TAG}\` (\`${KERNEL_PIXEL_SHA}\`)"
+            echo "- \`tiann/KernelSU\`: \`${KSU_SHA}\` (\`KSU_VERSION=${KSU_VERSION}\`)"
+            echo ""
+            echo "### Build Metadata"
+            echo '```text'
+            cat "${RUNNER_TEMP}/artifacts/BUILD_INFO.txt"
+            echo '```'
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo '```text'
+            cat "${RUNNER_TEMP}/artifacts/SHA256SUMS.txt"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload unsigned images, signed modules, and SHA256SUMS
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: muzel-${{ inputs.kernel_pixel_tag }}-ksu-${{ inputs.ksu_version }}
+          path: ${{ runner.temp }}/artifacts/
+          retention-days: 14
+          if-no-files-found: error
