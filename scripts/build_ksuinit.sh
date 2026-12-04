@@ -13,7 +13,18 @@ fi
 KSU_DIR="$(realpath "$1")"
 OUT_BIN="$(realpath -m "$2")"
 
-NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+# Prefer NDK r29/r28/r27 (NDK r30+ libc.a bundles rust_eh_personality causing duplicate symbol)
+NDK_HOME=""
+for major in 29 28 27; do
+  cand="$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -mindepth 1 -type d -name "${major}.*" 2>/dev/null | sort -V | tail -n 1 || true)"
+  if [[ -n "${cand}" && -d "${cand}" ]]; then
+    NDK_HOME="${cand}"
+    break
+  fi
+done
+if [[ -z "${NDK_HOME}" ]]; then
+  NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+fi
 if [[ -z "${NDK_HOME}" || ! -d "${NDK_HOME}" ]]; then
   NDK_HOME="$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
 fi
@@ -22,6 +33,7 @@ if [[ -z "${NDK_HOME}" || ! -d "${NDK_HOME}" ]]; then
   exit 1
 fi
 echo "Using Android NDK: ${NDK_HOME}"
+NDK_MAJOR="$(basename "${NDK_HOME}" | cut -d. -f1)"
 
 LIB_RS="${KSU_DIR}/userspace/ksuinit/src/lib.rs"
 python3 - "${LIB_RS}" <<'PY'
@@ -69,7 +81,11 @@ if [[ ! -f "${BUILTINS}" ]]; then
   exit 1
 fi
 
-export RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wno-unused-command-line-argument -C link-arg=${BUILTINS}"
+EXTRA_LINK_ARGS=""
+if [[ "${NDK_MAJOR}" =~ ^[0-9]+$ ]] && (( NDK_MAJOR >= 30 )); then
+  EXTRA_LINK_ARGS="-C link-arg=-Wl,--allow-multiple-definition"
+fi
+export RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wno-unused-command-line-argument -C link-arg=${BUILTINS} ${EXTRA_LINK_ARGS}"
 cargo build --package ksuinit --target=aarch64-linux-android --release
 
 BIN_PATH="${KSU_DIR}/target/aarch64-linux-android/release/ksuinit"
