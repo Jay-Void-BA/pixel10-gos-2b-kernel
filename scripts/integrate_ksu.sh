@@ -127,6 +127,32 @@ if "obj-$(CONFIG_KSU)" not in mk:
     open(makefile_path, "w", encoding="utf-8").write(mk)
 PY
 
+echo "=== 5b. Ensure security/selinux/{flask.h,av_permissions.h} are generated before modules when CONFIG_KSU is set ==="
+python3 - "${COMMON_DIR}/Makefile" <<'PY'
+import sys
+
+path = sys.argv[1]
+txt = open(path, "r", encoding="utf-8").read()
+marker = "ksu_selinux_headers:"
+if marker not in txt:
+    anchor = "ifdef CONFIG_HEADERS_INSTALL\nprepare: headers\nendif"
+    if anchor not in txt:
+        raise SystemExit("ERROR: Expected CONFIG_HEADERS_INSTALL block not found in common/Makefile")
+    addition = (
+        anchor
+        + "\n\n"
+        + "ifdef CONFIG_KSU\n"
+        + "PHONY += ksu_selinux_headers\n"
+        + "ksu_selinux_headers: prepare0\n"
+        + "\t@mkdir -p security/selinux\n"
+        + "\t$(Q)$(MAKE) $(build)=security/selinux security/selinux/flask.h\n"
+        + "prepare: ksu_selinux_headers\n"
+        + "endif"
+    )
+    txt = txt.replace(anchor, addition, 1)
+    open(path, "w", encoding="utf-8").write(txt)
+PY
+
 echo "=== 6. Enable CONFIG_KSU=m (and disable KSU_DEBUG) in muzel_defconfig ==="
 MUZEL_DEFCONFIG="${KERNEL_PIXEL_DIR}/private/devices/google/muzel/muzel_defconfig"
 if ! grep -q '^CONFIG_KSU=m$' "${MUZEL_DEFCONFIG}"; then
