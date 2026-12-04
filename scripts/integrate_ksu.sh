@@ -198,4 +198,8 @@ if new not in txt:
     open(path, "w", encoding="utf-8").write(txt)
 PY
 
+echo "=== 9. Export internal kernel symbols needed by CONFIG_KSU=m under CONFIG_MODULE_SIG_FORCE=y ==="
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+python3 "${SCRIPT_DIR}/export_ksu_symbols.py" "${COMMON_DIR}"
+
 echo "=== Integration complete ==="

@@ -4,14 +4,20 @@
 
 set -euo pipefail
 
-if [[ $# -ne 3 ]]; then
-  echo "Usage: $0 <kernel_pixel_dir> <output_dir> <expected_ksu_version>" >&2
+if [[ $# -ne 4 ]]; then
+  echo "Usage: $0 <kernel_pixel_dir> <output_dir> <expected_ksu_version> <ksuinit_bin>" >&2
   exit 1
 fi
 
 KERNEL_PIXEL_DIR="$(realpath "$1")"
 OUT_DIR="$(realpath -m "$2")"
 EXPECTED_KSU_VERSION="$3"
+KSUINIT_BIN="$(realpath "$4")"
+
+if [[ ! -s "${KSUINIT_BIN}" ]]; then
+  echo "ERROR: Missing patched ksuinit-aarch64 binary at ${KSUINIT_BIN}" >&2
+  exit 1
+fi
 
 DIST_DIR="${KERNEL_PIXEL_DIR}/out/muzel/dist"
 GKI_OUT="${KERNEL_PIXEL_DIR}/bazel-bin/common/kernel_aarch64"
@@ -155,6 +161,8 @@ echo "=== 6. Stage release artifacts (public cert only; NEVER signing_key.pem) =
 for f in "${REQUIRED_FILES[@]}"; do
   cp -f "${DIST_DIR}/${f}" "${OUT_DIR}/${f}"
 done
+cp -f "${KSUINIT_BIN}" "${OUT_DIR}/ksuinit-aarch64"
+chmod +x "${OUT_DIR}/ksuinit-aarch64"
 cp -f "${MUZEL_CONFIG}" "${OUT_DIR}/muzel.config"
 
 SIGN_CERT="${GKI_OUT}/certs/signing_key.x509"
@@ -209,6 +217,7 @@ echo "=== 7. Generate SHA256SUMS.txt ==="
     Image.lz4 \
     dtb.img \
     kernelsu.ko \
+    ksuinit-aarch64 \
     signed-modules.tar.zst \
     signing_key.x509 \
     muzel.config \

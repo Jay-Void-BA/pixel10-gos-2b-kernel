@@ -41,6 +41,34 @@ jobs:
       - name: Checkout CI repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Fetch pinned tiann/KernelSU and build signed-LKM-safe ksuinit-aarch64
+        env:
+          KSU_SHA: ${{ inputs.ksu_sha }}
+        run: |
+          set -euo pipefail
+          WORK_DIR="${RUNNER_TEMP}/work"
+          PREBUILT_DIR="${RUNNER_TEMP}/prebuilt"
+          mkdir -p "${WORK_DIR}/KernelSU" "${PREBUILT_DIR}"
+          cd "${WORK_DIR}/KernelSU"
+          git init -q
+          git remote add origin https://github.com/tiann/KernelSU.git
+          git fetch --depth=1 origin "${KSU_SHA}"
+          git checkout -q FETCH_HEAD
+          ACTUAL_KSU_SHA="$(git rev-parse HEAD)"
+          echo "KernelSU HEAD: ${ACTUAL_KSU_SHA}"
+          if [[ "${ACTUAL_KSU_SHA}" != "${KSU_SHA}" ]]; then
+            echo "ERROR: KernelSU SHA mismatch! expected=${KSU_SHA}, actual=${ACTUAL_KSU_SHA}" >&2
+            exit 1
+          fi
+          # Stage kernel/ tree before deleting full KernelSU checkout after ksuinit build
+          mkdir -p "${PREBUILT_DIR}/ksu_src"
+          cp -aL "${WORK_DIR}/KernelSU/kernel" "${PREBUILT_DIR}/ksu_src/kernel"
+          chmod +x "${GITHUB_WORKSPACE}/scripts/build_ksuinit.sh"
+          "${GITHUB_WORKSPACE}/scripts/build_ksuinit.sh" \
+            "${WORK_DIR}/KernelSU" \
+            "${PREBUILT_DIR}/ksuinit-aarch64"
+          rm -rf "${WORK_DIR}/KernelSU" "${HOME}/.cargo/registry" "${HOME}/.cargo/git"
+
       - name: Deep disk cleanup for Kleaf build
         run: |
           set -euo pipefail
@@ -132,32 +160,17 @@ jobs:
           echo "build/kernel HEAD: $(git -C build/kernel rev-parse HEAD)"
           df -h
 
-      - name: Fetch tiann/KernelSU at exact pinned SHA and integrate in-tree
+      - name: Integrate KernelSU in-tree and export required symbols
         env:
-          KSU_SHA: ${{ inputs.ksu_sha }}
           KSU_VERSION: ${{ inputs.ksu_version }}
         run: |
           set -euo pipefail
-          WORK_DIR="${RUNNER_TEMP}/work"
-          mkdir -p "${WORK_DIR}/KernelSU"
-          cd "${WORK_DIR}/KernelSU"
-          git init -q
-          git remote add origin https://github.com/tiann/KernelSU.git
-          git fetch --depth=1 origin "${KSU_SHA}"
-          git checkout -q FETCH_HEAD
-          ACTUAL_KSU_SHA="$(git rev-parse HEAD)"
-          echo "KernelSU HEAD: ${ACTUAL_KSU_SHA}"
-          if [[ "${ACTUAL_KSU_SHA}" != "${KSU_SHA}" ]]; then
-            echo "ERROR: KernelSU SHA mismatch! expected=${KSU_SHA}, actual=${ACTUAL_KSU_SHA}" >&2
-            exit 1
-          fi
-          chmod +x "${GITHUB_WORKSPACE}/scripts/integrate_ksu.sh"
+          chmod +x "${GITHUB_WORKSPACE}/scripts/integrate_ksu.sh" "${GITHUB_WORKSPACE}/scripts/export_ksu_symbols.py"
           "${GITHUB_WORKSPACE}/scripts/integrate_ksu.sh" \
-            "${WORK_DIR}/kernel_pixel" \
-            "${WORK_DIR}/KernelSU" \
+            "${RUNNER_TEMP}/work/kernel_pixel" \
+            "${RUNNER_TEMP}/prebuilt/ksu_src" \
             "${KSU_VERSION}"
-          # Reclaim standalone KernelSU checkout before heavy Bazel build
-          rm -rf "${WORK_DIR}/KernelSU"
+          rm -rf "${RUNNER_TEMP}/prebuilt/ksu_src"
 
       - name: Build Pixel 10 (muzel) 6.18 kernel and signed modules via Kleaf
         run: |
@@ -178,7 +191,8 @@ jobs:
           "${GITHUB_WORKSPACE}/scripts/verify_and_package.sh" \
             "${RUNNER_TEMP}/work/kernel_pixel" \
             "${RUNNER_TEMP}/artifacts" \
-            "${KSU_VERSION}"
+            "${KSU_VERSION}" \
+            "${RUNNER_TEMP}/prebuilt/ksuinit-aarch64"
 
       - name: Publish build summary
         env:
@@ -204,7 +218,7 @@ jobs:
             echo '```'
           } >> "${GITHUB_STEP_SUMMARY}"
 
-      - name: Upload unsigned images, signed modules, and SHA256SUMS
+      - name: Upload unsigned images, signed modules, ksuinit, and SHA256SUMS
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: muzel-${{ inputs.kernel_pixel_tag }}-ksu-${{ inputs.ksu_version }}
