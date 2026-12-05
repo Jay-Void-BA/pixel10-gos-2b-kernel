@@ -1,28 +1,36 @@
 name: Build Pixel 10 (muzel) GrapheneOS 6.18 Kernel + KernelSU LKM
 
 on:
+  schedule:
+    # Weekly check: Thursday 20:17 UTC = Friday 04:17 CST (avoids top-of-hour CI congestion)
+    - cron: "17 20 * * 4"
   workflow_dispatch:
     inputs:
       kernel_pixel_tag:
-        description: "GrapheneOS/kernel_pixel exact release tag"
-        required: true
-        default: "2026113000"
+        description: "GrapheneOS/kernel_pixel tag (leave blank to auto-track frankel-stable)"
+        required: false
+        default: ""
         type: string
       kernel_pixel_sha:
-        description: "Expected 40-char Commit SHA for kernel_pixel_tag"
-        required: true
-        default: "d31fb380a0627471bcf0d90baa8a20e136159800"
+        description: "Optional 40-char Commit SHA assertion for manual kernel_pixel_tag"
+        required: false
+        default: ""
         type: string
       ksu_sha:
         description: "Pinned 40-char Commit SHA for tiann/KernelSU"
-        required: true
+        required: false
         default: "4fa3fc726a2f21a62c6a13601027ec32bdc2ff57"
         type: string
       ksu_version:
         description: "Static KSU_VERSION (30000 + commit count at ksu_sha)"
-        required: true
+        required: false
         default: "32747"
         type: string
+      force_build:
+        description: "Force rebuild even if baseline or matching Release already exists"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -32,10 +40,49 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  check-update:
+    name: Check GrapheneOS Stable update
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      reason: ${{ steps.resolve.outputs.reason }}
+      frankel_stable: ${{ steps.resolve.outputs.frankel_stable }}
+      kernel_pixel_tag: ${{ steps.resolve.outputs.kernel_pixel_tag }}
+      kernel_pixel_sha: ${{ steps.resolve.outputs.kernel_pixel_sha }}
+      ksu_sha: ${{ steps.resolve.outputs.ksu_sha }}
+      ksu_version: ${{ steps.resolve.outputs.ksu_version }}
+      scripts_sha8: ${{ steps.resolve.outputs.scripts_sha8 }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      ksu_latest_release: ${{ steps.resolve.outputs.ksu_latest_release }}
+
+    steps:
+      - name: Checkout CI repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve upstream Stable tag and deduplicate against Releases
+        id: resolve
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          INPUT_KERNEL_TAG: ${{ inputs.kernel_pixel_tag }}
+          INPUT_KERNEL_SHA: ${{ inputs.kernel_pixel_sha }}
+          INPUT_KSU_SHA: ${{ inputs.ksu_sha }}
+          INPUT_KSU_VERSION: ${{ inputs.ksu_version }}
+          INPUT_FORCE_BUILD: ${{ inputs.force_build }}
+          SCRIPTS_DIR: ${{ github.workspace }}/scripts
+        run: python3 "${GITHUB_WORKSPACE}/scripts/resolve_upstream.py"
+
   build-muzel-ksu:
     name: Build muzel 6.18 + KernelSU LKM
+    needs: check-update
+    if: needs.check-update.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 240
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout CI repository
@@ -43,7 +90,7 @@ jobs:
 
       - name: Fetch pinned tiann/KernelSU and build signed-LKM-safe ksuinit-aarch64
         env:
-          KSU_SHA: ${{ inputs.ksu_sha }}
+          KSU_SHA: ${{ needs.check-update.outputs.ksu_sha }}
         run: |
           set -euo pipefail
           WORK_DIR="${RUNNER_TEMP}/work"
@@ -119,8 +166,8 @@ jobs:
 
       - name: Fetch GrapheneOS/kernel_pixel at exact pinned tag and SHA
         env:
-          KERNEL_PIXEL_TAG: ${{ inputs.kernel_pixel_tag }}
-          KERNEL_PIXEL_SHA: ${{ inputs.kernel_pixel_sha }}
+          KERNEL_PIXEL_TAG: ${{ needs.check-update.outputs.kernel_pixel_tag }}
+          KERNEL_PIXEL_SHA: ${{ needs.check-update.outputs.kernel_pixel_sha }}
         run: |
           set -euo pipefail
           WORK_DIR="${RUNNER_TEMP}/work"
@@ -162,10 +209,13 @@ jobs:
 
       - name: Integrate KernelSU in-tree and export required symbols
         env:
-          KSU_VERSION: ${{ inputs.ksu_version }}
+          KSU_VERSION: ${{ needs.check-update.outputs.ksu_version }}
         run: |
           set -euo pipefail
-          chmod +x "${GITHUB_WORKSPACE}/scripts/integrate_ksu.sh" "${GITHUB_WORKSPACE}/scripts/export_ksu_symbols.py"
+          chmod +x \
+            "${GITHUB_WORKSPACE}/scripts/integrate_ksu.sh" \
+            "${GITHUB_WORKSPACE}/scripts/export_ksu_symbols.py" \
+            "${GITHUB_WORKSPACE}/scripts/patch_ksu_mte.py"
           "${GITHUB_WORKSPACE}/scripts/integrate_ksu.sh" \
             "${RUNNER_TEMP}/work/kernel_pixel" \
             "${RUNNER_TEMP}/prebuilt/ksu_src" \
@@ -184,7 +234,7 @@ jobs:
 
       - name: Verify hardening, kernelsu.ko signature tail, and package outputs
         env:
-          KSU_VERSION: ${{ inputs.ksu_version }}
+          KSU_VERSION: ${{ needs.check-update.outputs.ksu_version }}
         run: |
           set -euo pipefail
           chmod +x "${GITHUB_WORKSPACE}/scripts/verify_and_package.sh"
@@ -196,14 +246,18 @@ jobs:
 
       - name: Publish build summary
         env:
-          KERNEL_PIXEL_TAG: ${{ inputs.kernel_pixel_tag }}
-          KERNEL_PIXEL_SHA: ${{ inputs.kernel_pixel_sha }}
-          KSU_SHA: ${{ inputs.ksu_sha }}
-          KSU_VERSION: ${{ inputs.ksu_version }}
+          FRANKEL_STABLE: ${{ needs.check-update.outputs.frankel_stable }}
+          KERNEL_PIXEL_TAG: ${{ needs.check-update.outputs.kernel_pixel_tag }}
+          KERNEL_PIXEL_SHA: ${{ needs.check-update.outputs.kernel_pixel_sha }}
+          KSU_SHA: ${{ needs.check-update.outputs.ksu_sha }}
+          KSU_VERSION: ${{ needs.check-update.outputs.ksu_version }}
+          RELEASE_TAG: ${{ needs.check-update.outputs.release_tag }}
         run: |
           {
             echo "## Pixel 10 (\`muzel\`) 6.18 + KernelSU LKM Build Summary"
             echo ""
+            echo "- Release Tag: \`${RELEASE_TAG}\`"
+            echo "- GrapheneOS \`frankel-stable\`: \`${FRANKEL_STABLE}\`"
             echo "- \`GrapheneOS/kernel_pixel\`: \`${KERNEL_PIXEL_TAG}\` (\`${KERNEL_PIXEL_SHA}\`)"
             echo "- \`tiann/KernelSU\`: \`${KSU_SHA}\` (\`KSU_VERSION=${KSU_VERSION}\`)"
             echo ""
@@ -221,7 +275,80 @@ jobs:
       - name: Upload unsigned images, signed modules, ksuinit, and SHA256SUMS
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: muzel-${{ inputs.kernel_pixel_tag }}-ksu-${{ inputs.ksu_version }}
+          name: ${{ needs.check-update.outputs.release_tag }}
           path: ${{ runner.temp }}/artifacts/
-          retention-days: 14
+          retention-days: 30
           if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [check-update, build-muzel-ksu]
+    if: needs.check-update.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download verified build artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: ${{ needs.check-update.outputs.release_tag }}
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Pre-release safety audit (SHA-256 + zero private keys)
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/release-assets"
+          sha256sum -c SHA256SUMS.txt
+          if find . \( -name "*.pem" -o -name "*.key" -o -name "*.pk8" \) | grep -q .; then
+            echo "ERROR: Private key artifact detected before release publication!" >&2
+            exit 1
+          fi
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FRANKEL_STABLE: ${{ needs.check-update.outputs.frankel_stable }}
+          KERNEL_PIXEL_TAG: ${{ needs.check-update.outputs.kernel_pixel_tag }}
+          KERNEL_PIXEL_SHA: ${{ needs.check-update.outputs.kernel_pixel_sha }}
+          KSU_SHA: ${{ needs.check-update.outputs.ksu_sha }}
+          KSU_VERSION: ${{ needs.check-update.outputs.ksu_version }}
+          RELEASE_TAG: ${{ needs.check-update.outputs.release_tag }}
+          KSU_LATEST_RELEASE: ${{ needs.check-update.outputs.ksu_latest_release }}
+        run: |
+          set -euo pipefail
+          ASSETS_DIR="${RUNNER_TEMP}/release-assets"
+          NOTES_FILE="${RUNNER_TEMP}/release_notes.md"
+
+          {
+            echo "## Pixel 10 (\`frankel\` / \`muzel\`) GrapheneOS 6.18 + KernelSU LKM"
+            echo ""
+            echo "- **GrapheneOS \`frankel-stable\`**: \`${FRANKEL_STABLE}\`"
+            echo "- **\`GrapheneOS/kernel_pixel\`**: \`${KERNEL_PIXEL_TAG}\` (\`${KERNEL_PIXEL_SHA}\`)"
+            echo "- **Pinned \`tiann/KernelSU\`**: \`${KSU_SHA}\` (\`KSU_VERSION=${KSU_VERSION}\`)"
+            echo "- **Latest upstream \`tiann/KernelSU\` Release**: \`${KSU_LATEST_RELEASE}\` (informational)"
+            echo ""
+            echo "### Build Metadata"
+            echo '```text'
+            cat "${ASSETS_DIR}/BUILD_INFO.txt"
+            echo '```'
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo '```text'
+            cat "${ASSETS_DIR}/SHA256SUMS.txt"
+            echo '```'
+            echo ""
+            echo "> All partition images are unsigned; all \`.ko\` modules are signed with this build's ephemeral RSA-4096 key (discarded in runner). Patch \`init_boot\` and re-sign AVB/OTA offline with your local keys."
+          } > "${NOTES_FILE}"
+
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "${ASSETS_DIR}"/* --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --notes-file "${NOTES_FILE}"
+          else
+            gh release create "${RELEASE_TAG}" "${ASSETS_DIR}"/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "muzel ${KERNEL_PIXEL_TAG} + KernelSU ${KSU_VERSION}" \
+              --notes-file "${NOTES_FILE}"
+          fi

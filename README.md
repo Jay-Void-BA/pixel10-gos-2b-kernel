@@ -21,9 +21,17 @@ Reproducible GitHub Actions kernel builder for **Google Pixel 10 (`frankel` / Te
 | `tiann/KernelSU` | `4fa3fc726a2f21a62c6a13601027ec32bdc2ff57` (`KSU_VERSION=32747`) |
 | Build target | `./build_muzel.sh` (`//private/devices/google/muzel:muzel/dist`) |
 
+## Automated Weekly Schedule
+
+The workflow [`.github/workflows/build-muzel-ksu.yml`](.github/workflows/build-muzel-ksu.yml) runs automatically **once a week** (Thursday 20:17 UTC / Friday 04:17 CST) and also supports manual `workflow_dispatch`:
+
+1. **`check-update`** (`contents: read`): queries official `releases.grapheneos.org/overview.json` for `frankel.stable`, resolves the matching `GrapheneOS/kernel_pixel` tag + 40-char commit SHA, computes a deterministic release tag `muzel-<kernel_tag>-ksu-<ksu_version>-<scripts_sha8>`, and skips cleanly if that release already exists (or matches the locally verified baseline).
+2. **`build-muzel-ksu`** (`contents: read`): runs only when an update is detected (or `force_build=true`), applying in-tree KernelSU integration, ARM64 MTE tag preservation (`scripts/patch_ksu_mte.py`), required kernel symbol exports (`scripts/export_ksu_symbols.py`), and signed-LKM-safe `ksuinit-aarch64` (`scripts/build_ksuinit.sh`).
+3. **`publish-release`** (`contents: write`): independently re-verifies `SHA256SUMS.txt` and zero private keys, then publishes permanent assets to GitHub Releases.
+
 ## Outputs
 
-Each workflow run uploads an artifact containing:
+Each build uploads an Actions artifact (30-day retention) and publishes a GitHub Release containing:
 
 - `boot.img`, `dtbo.img`, `vendor_kernel_boot.img`, `system_dlkm.img`, `vendor_dlkm.img`
 - `Image.lz4`, `dtb.img`
