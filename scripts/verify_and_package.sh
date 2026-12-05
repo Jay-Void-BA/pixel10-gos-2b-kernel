@@ -3,6 +3,7 @@
 # zero private-key leakage, and generate SHA-256 manifest.
 
 set -euo pipefail
+export PATH="${PATH}:/usr/sbin:/sbin"
 
 if [[ $# -ne 4 ]]; then
   echo "Usage: $0 <kernel_pixel_dir> <output_dir> <expected_ksu_version> <ksuinit_bin>" >&2

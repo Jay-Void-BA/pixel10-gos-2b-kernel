@@ -377,10 +377,12 @@ def apply_special_exports(common_dir: Path) -> None:
         flush_c.write_text(txt, encoding="utf-8")
         print("  [SPECIAL] dcache_clean_inval_poc -> arch/arm64/mm/flush.c")
 
-    # 3. __arm64_sys_close -> fs/open.c, __arm64_sys_setns -> kernel/nsproxy.c
+    # 3. __arm64_sys_close -> fs/open.c, __arm64_sys_setns -> kernel/nsproxy.c,
+    #    __arm64_sys_unshare -> kernel/fork.c
     syscall_specs = [
         ("fs/open.c", "SYSCALL_DEFINE1(close,", "__arm64_sys_close"),
         ("kernel/nsproxy.c", "SYSCALL_DEFINE2(setns,", "__arm64_sys_setns"),
+        ("kernel/fork.c", "SYSCALL_DEFINE1(unshare,", "__arm64_sys_unshare"),
     ]
     for rel, macro_anchor, sym in syscall_specs:
         p = common_dir / rel
