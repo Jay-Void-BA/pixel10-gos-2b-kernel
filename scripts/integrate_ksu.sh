@@ -53,6 +53,10 @@ fi
 echo "=== 2. Verify ANDROID_GKI_VFS_internal namespace import exists ==="
 grep -q 'ANDROID_GKI_VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver' "${TARGET_KSU_DIR}/core/init.c"
 
+echo "=== 2b. Preserve ARM64 MTE tags on uaccess pointers (fix -EFAULT under MTE_FORCE_ON) ==="
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+python3 "${SCRIPT_DIR}/patch_ksu_mte.py" "${TARGET_KSU_DIR}"
+
 echo "=== 3. Patch common/drivers/kernelsu/Kconfig (default n so base GKI stays untouched) ==="
 python3 - "${TARGET_KSU_DIR}/Kconfig" <<'PY'
 import sys
