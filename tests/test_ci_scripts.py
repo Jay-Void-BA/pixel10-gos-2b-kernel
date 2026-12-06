@@ -17,6 +17,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import export_ksu_symbols  # noqa: E402
 import patch_ksu_mte  # noqa: E402
 import resolve_upstream  # noqa: E402
+import sync_manifest  # noqa: E402
 
 
 SAMPLE_MANIFEST_618 = """<?xml version="1.0" encoding="UTF-8"?>
@@ -138,6 +139,66 @@ class TestExportKsuSymbols(unittest.TestCase):
         stripped = export_ksu_symbols.strip_if_zero_blocks(src)
         self.assertNotIn("fake_sym", stripped)
         self.assertIn("real_sym", stripped)
+
+
+SAMPLE_AOSP_MANIFEST = """<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <remote name="aosp" fetch="https://android.googlesource.com/" />
+  <remote name="grapheneos" fetch="https://github.com/GrapheneOS/" />
+  <default remote="aosp" />
+  <project name="kernel_build" path="build/kernel" remote="grapheneos" revision="5720ea70c1823c44acb7703edc68be3946312880" upstream="refs/heads/17" dest-branch="refs/heads/17" groups="dependencies,ddk">
+    <linkfile dest="MODULE.bazel" src="kleaf/bzlmod/bazel.MODULE.bazel" />
+  </project>
+  <project name="kernel_common-6.18" path="common" remote="grapheneos" revision="58c6344cf6c2103321b60b3bc50c5e5a6db7e6e5" upstream="refs/heads/17-muzel" dest-branch="refs/heads/17-muzel" groups="dependencies">
+    <linkfile dest=".clang-format" src=".clang-format" />
+    <linkfile dest="aosp" src="." />
+  </project>
+  <project name="platform/external/dtc" path="external/dtc" revision="b1b38550eb3c0df409295aa93560356e12c7fb7d" upstream="main-kernel-2026" dest-branch="main-kernel-2026" groups="dependencies,ddk" />
+</manifest>
+"""
+
+
+class TestSyncManifest(unittest.TestCase):
+    def test_partition_manifest_moves_only_missing_grapheneos_branches(self):
+        checked = []
+
+        def fake_checker(url, ref):
+            checked.append((url, ref))
+            return ref != "refs/heads/17-muzel"
+
+        sanitized, direct = sync_manifest.partition_manifest(SAMPLE_AOSP_MANIFEST, branch_checker=fake_checker)
+        # Must NEVER probe AOSP remote (avoids HTTP 429)
+        self.assertEqual(len(checked), 2)
+        self.assertTrue(all("github.com/GrapheneOS/" in u for u, _ in checked))
+        # Only kernel_common-6.18 moved to direct SHA fetch with linkfiles intact
+        self.assertEqual(len(direct), 1)
+        self.assertEqual(direct[0]["path"], "common")
+        self.assertEqual(direct[0]["revision"], "58c6344cf6c2103321b60b3bc50c5e5a6db7e6e5")
+        self.assertEqual(len(direct[0]["linkfiles"]), 2)
+        # Sanitized manifest keeps kernel_build & AOSP dtc, drops common
+        self.assertNotIn("kernel_common-6.18", sanitized)
+        self.assertIn("kernel_build", sanitized)
+        self.assertIn("platform/external/dtc", sanitized)
+
+    def test_apply_linkfiles_and_path_traversal_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            common = ws / "common"
+            common.mkdir()
+            (common / ".clang-format").write_text("style\n", encoding="utf-8")
+            sync_manifest.apply_link_and_copy_files(
+                ws,
+                "common",
+                [{"src": ".clang-format", "dest": ".clang-format"}, {"src": ".", "dest": "aosp"}],
+                [],
+            )
+            self.assertEqual(os.readlink(ws / "aosp"), "common")
+            self.assertEqual(os.readlink(ws / ".clang-format"), "common/.clang-format")
+
+            with self.assertRaises(RuntimeError):
+                sync_manifest.apply_link_and_copy_files(
+                    ws, "common", [{"src": ".clang-format", "dest": "../escape"}], []
+                )
 
 
 if __name__ == "__main__":

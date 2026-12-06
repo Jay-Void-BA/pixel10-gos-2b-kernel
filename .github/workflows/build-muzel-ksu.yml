@@ -192,27 +192,11 @@ jobs:
             exit 1
           fi
 
-      - name: Sync Kleaf dependencies with repo sync -j4 (HTTP 429 safe)
+      - name: Sync Kleaf dependencies (HTTP 429 & upstream branch-rename safe)
         run: |
           set -euo pipefail
-          cd "${RUNNER_TEMP}/work/kernel_pixel"
-          repo init --standalone-manifest \
-            -u "file://${PWD}/aosp_manifest.xml" \
-            --groups=dependencies \
-            --partial-clone
-          for attempt in 1 2 3; do
-            echo "=== repo sync attempt ${attempt} (-j4) ==="
-            if repo sync -j4 --current-branch --no-tags --force-sync --no-clone-bundle; then
-              break
-            fi
-            if [[ "${attempt}" -eq 3 ]]; then
-              echo "ERROR: repo sync failed after 3 attempts" >&2
-              exit 1
-            fi
-            sleep 30
-          done
-          echo "common HEAD: $(git -C common rev-parse HEAD)"
-          echo "build/kernel HEAD: $(git -C build/kernel rev-parse HEAD)"
+          chmod +x "${GITHUB_WORKSPACE}/scripts/sync_manifest.py"
+          python3 "${GITHUB_WORKSPACE}/scripts/sync_manifest.py" "${RUNNER_TEMP}/work/kernel_pixel"
           df -h
 
       - name: Integrate KernelSU in-tree, preserve ARM64 MTE tags, and export required symbols
@@ -236,6 +220,7 @@ jobs:
           set -euo pipefail
           cd "${RUNNER_TEMP}/work/kernel_pixel"
           ./build_muzel.sh \
+            --repo_manifest="${PWD}:${PWD}/aosp_manifest.xml" \
             --notrim \
             --nokmi_symbol_list_strict_mode \
             --nokmi_symbol_list_violations_check
