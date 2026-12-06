@@ -296,9 +296,15 @@ for mf in ("system_dlkm.modules.load", "vendor_dlkm.modules.load", "vendor_kerne
     if os.path.isfile(p) and "kernelsu.ko" in open(p, encoding="utf-8", errors="replace").read():
         raise SystemExit(f"ERROR: kernelsu.ko leaked into {mf}!")
 
-# 5b. Unsparse (if sparse) system_dlkm.img & vendor_dlkm.img and assert zero kernelsu.ko
+# 5b. Unsparse (if sparse) raw Kleaf system_dlkm.img and assert zero kernelsu.ko.
+# Note: Raw Kleaf vendor_dlkm.img is intentionally NOT published (GrapheneOS
+# build_dist.sh never signs out-of-tree modules inside raw Kleaf .img, and Kleaf
+# automatically places leftover LGA_MODULE_OUTS including kernelsu.ko inside its
+# unused vendor_dlkm.img). Phase 2 instead repacks official GrapheneOS
+# vendor_dlkm.img (110 official modules, zero kernelsu.ko), and step 5a above
+# already asserts vendor_dlkm.modules.load excludes kernelsu.ko.
 SPARSE_MAGIC = b"\x3a\xff\x26\xed"
-for img_name in ("system_dlkm.img", "vendor_dlkm.img"):
+for img_name in ("system_dlkm.img",):
     img_path = os.path.join(dist_dir, img_name)
     with open(img_path, "rb") as fh:
         hdr = fh.read(4)
@@ -319,21 +325,20 @@ vkb_path = os.path.join(dist_dir, "vendor_kernel_boot.img")
 vkb = open(vkb_path, "rb").read()
 if not vkb.startswith(b"VNDRBOOT"):
     raise SystemExit("ERROR: vendor_kernel_boot.img missing VNDRBOOT header!")
-# Scan decompressed ramdisk payloads (lz4 legacy/frame or raw cpio)
 if b"kernelsu.ko" in vkb:
     raise SystemExit("ERROR: kernelsu.ko string found in vendor_kernel_boot.img!")
-# Parse v4 vendor boot header to decompress vendor_ramdisk_size bytes if lz4-compressed
+# Parse v4 vendor boot header (header_size sits at byte offset 2096)
 hdr_ver, page_size = struct.unpack_from("<II", vkb, 8)
 if hdr_ver == 4:
     ramdisk_size = struct.unpack_from("<I", vkb, 24)[0]
-    header_size = struct.unpack_from("<I", vkb, 2124)[0]
+    header_size = struct.unpack_from("<I", vkb, 2096)[0]
     ramdisk_off = ((header_size + page_size - 1) // page_size) * page_size
     ramdisk = vkb[ramdisk_off : ramdisk_off + ramdisk_size]
     if ramdisk[:4] in (b"\x02\x21\x4c\x18", b"\x04\x22\x4d\x18"):
         dec = subprocess.check_output(["lz4", "-d", "-c"], input=ramdisk)
         if b"kernelsu.ko" in dec:
             raise SystemExit("ERROR: kernelsu.ko leaked inside vendor_kernel_boot.img ramdisk!")
-print("  [OK] Zero kernelsu.ko leak across vendor_kernel_boot / system_dlkm / vendor_dlkm")
+print("  [OK] Zero kernelsu.ko leak across *.modules.load, system_dlkm.img & vendor_kernel_boot.img ramdisk")
 
 # 5d. Enforce Pixel 10 (frankel) empirical partition size ceilings (leaving AVB footer headroom)
 # Actual frankel partitions: boot=64 MiB, dtbo=16 MiB, vendor_kernel_boot=64 MiB, init_boot=8 MiB

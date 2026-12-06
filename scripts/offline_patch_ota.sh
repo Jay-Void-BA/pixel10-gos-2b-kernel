@@ -400,6 +400,8 @@ dep_diffs = []
 vms = set()
 for dst in targets:
     name = os.path.basename(dst)
+    if name == "kernelsu.ko":
+        raise SystemExit(f"ERROR: kernelsu.ko must NEVER be present in {label}!")
     src = os.path.join(ci_dir, name)
     if not os.path.isfile(src):
         raise SystemExit(f"ERROR: Missing CI signed module '{name}' required by official {label}!")
