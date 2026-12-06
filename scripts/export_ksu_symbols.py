@@ -1,19 +1,30 @@
 #!/usr/bin/env python3
 """
-Export internal kernel symbols referenced by in-tree KernelSU LKM (CONFIG_KSU=m)
+Export internal kernel symbols required by in-tree KernelSU LKM (CONFIG_KSU=m)
 so modpost resolves every symbol cleanly AND the kernel's native module loader
 binds them after verifying the RSA-4096 PKCS#7 signature under
 CONFIG_MODULE_SIG_FORCE=y (zero in-memory ELF tampering by ksuinit).
+
+Empirically pruned against real muzel 6.18 kernelsu.ko (`nm -u`):
+- Zero unused candidate exports (removed kallsyms_on_each_match_symbol,
+  ksys_unshare, security_inode_getsecid, vfs_getattr).
+- Exact Linux 6.18 preferred file mappings with deterministic fallback scan
+  and Fail-Closed error if any required symbol is neither exported nor found.
+- Records newly inserted exports to KSU_ADDED_EXPORTS_FILE (or argv[2]) and
+  prints `git diff -U2` for CI symbol auditing.
 """
+
+from __future__ import annotations
 
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
-# Comprehensive superset of kernel symbols referenced by tiann/KernelSU (6.18 LKM).
+# Empirically verified minimal required symbol set referenced by kernelsu.ko (6.18 LKM).
 # Any symbol already exported via EXPORT_SYMBOL* in common/ is automatically skipped.
-CANDIDATE_SYMBOLS = sorted({
+REQUIRED_SYMBOLS = sorted({
     "___ratelimit",
     "__alloc_pages_noprof",
     "__arch_copy_from_user",
@@ -133,7 +144,6 @@ CANDIDATE_SYMBOLS = sorted({
     "kallsyms_lookup",
     "kallsyms_lookup_name",
     "kallsyms_lookup_size_offset",
-    "kallsyms_on_each_match_symbol",
     "kallsyms_on_each_symbol",
     "kasan_flag_enabled",
     "kasprintf",
@@ -150,7 +160,6 @@ CANDIDATE_SYMBOLS = sorted({
     "kstrdup",
     "kstrtouint",
     "kstrtoull",
-    "ksys_unshare",
     "ktime_get",
     "kvfree",
     "kvfree_call_rcu",
@@ -192,7 +201,6 @@ CANDIDATE_SYMBOLS = sorted({
     "scnprintf",
     "seccomp_filter_release",
     "security_bounded_transition",
-    "security_inode_getsecid",
     "security_release_secctx",
     "security_secctx_to_secid",
     "security_secid_to_secctx",
@@ -243,11 +251,10 @@ CANDIDATE_SYMBOLS = sorted({
     "up_read",
     "up_write",
     "validate_usercopy_range",
-    "vfs_getattr",
     "vmalloc_noprof",
 })
 
-# Deterministic preferred files for symbols where multiple archs/subsystems may exist.
+# Exact Linux 6.18 verified preferred files (prevents arch/subsystem ambiguity).
 PREFERRED_FILES = {
     "__set_fixmap": "arch/arm64/mm/fixmap.c",
     "arm64_use_ng_mappings": "arch/arm64/mm/mmu.c",
@@ -267,21 +274,19 @@ PREFERRED_FILES = {
     "anon_inode_create_getfile": "fs/anon_inodes.c",
     "alloc_uid": "kernel/user.c",
     "free_uid": "kernel/user.c",
-    "set_cred_ucounts": "kernel/ucount.c",
+    "set_cred_ucounts": "kernel/cred.c",
     "change_pid": "kernel/pid.c",
     "free_pids": "kernel/pid.c",
     "find_pid_ns": "kernel/pid.c",
     "find_task_by_vpid": "kernel/pid.c",
-    "current_is_single_threaded": "kernel/fork.c",
-    "ksys_unshare": "kernel/fork.c",
+    "current_is_single_threaded": "lib/is_single_threaded.c",
     "seccomp_filter_release": "kernel/seccomp.c",
     "task_work_add": "kernel/task_work.c",
     "kallsyms_lookup": "kernel/kallsyms.c",
     "kallsyms_lookup_name": "kernel/kallsyms.c",
     "kallsyms_lookup_size_offset": "kernel/kallsyms.c",
     "kallsyms_on_each_symbol": "kernel/kallsyms.c",
-    "kallsyms_on_each_match_symbol": "kernel/kallsyms.c",
-    "bpf_get_btf_vmlinux": "kernel/bpf/btf.c",
+    "bpf_get_btf_vmlinux": "kernel/bpf/verifier.c",
     "btf_find_by_name_kind": "kernel/bpf/btf.c",
     "btf_name_by_offset": "kernel/bpf/btf.c",
     "btf_type_by_id": "kernel/bpf/btf.c",
@@ -343,6 +348,30 @@ EXPORT_RE = re.compile(
 )
 
 
+def strip_if_zero_blocks(text: str) -> str:
+    """Strip `#if 0 ... #endif` blocks so disabled exports are not falsely counted."""
+    out: list[str] = []
+    depth = 0
+    skip_depth = 0
+    for line in text.splitlines(keepends=True):
+        s = line.strip()
+        if re.match(r"^#\s*if(?:def|ndef)?\b", s):
+            depth += 1
+            if skip_depth == 0 and re.match(r"^#\s*if\s+0\b", s):
+                skip_depth = depth
+        elif re.match(r"^#\s*endif\b", s):
+            if skip_depth == depth:
+                skip_depth = 0
+            depth = max(0, depth - 1)
+            continue
+        elif re.match(r"^#\s*(?:else|elif)\b", s) and skip_depth == depth:
+            skip_depth = 0
+            continue
+        if skip_depth == 0:
+            out.append(line)
+    return "".join(out)
+
+
 def ensure_export_include(text: str) -> str:
     if "<linux/export.h>" in text or "<linux/module.h>" in text:
         return text
@@ -354,7 +383,9 @@ def ensure_export_include(text: str) -> str:
     return "#include <linux/export.h>\n" + text
 
 
-def apply_special_exports(common_dir: Path) -> None:
+def apply_special_exports(common_dir: Path) -> list[tuple[str, str]]:
+    special_added: list[tuple[str, str]] = []
+
     # 1. __tracepoint_sys_enter -> EXPORT_TRACEPOINT_SYMBOL_GPL(sys_enter)
     ptrace = common_dir / "arch/arm64/kernel/ptrace.c"
     txt = ptrace.read_text(encoding="utf-8")
@@ -364,7 +395,8 @@ def apply_special_exports(common_dir: Path) -> None:
             raise SystemExit("ERROR: Anchor EXPORT_TRACEPOINT_SYMBOL_GPL(sys_exit) not found in ptrace.c")
         txt = txt.replace(anchor, anchor + "\nEXPORT_TRACEPOINT_SYMBOL_GPL(sys_enter);", 1)
         ptrace.write_text(txt, encoding="utf-8")
-        print("  [SPECIAL] sys_enter -> arch/arm64/kernel/ptrace.c")
+        print("  [SPECIAL] __tracepoint_sys_enter -> arch/arm64/kernel/ptrace.c")
+        special_added.append(("__tracepoint_sys_enter", "arch/arm64/kernel/ptrace.c"))
 
     # 2. dcache_clean_inval_poc -> arch/arm64/mm/flush.c
     flush_c = common_dir / "arch/arm64/mm/flush.c"
@@ -376,6 +408,7 @@ def apply_special_exports(common_dir: Path) -> None:
         txt = txt.replace(anchor, anchor + "\nEXPORT_SYMBOL_GPL(dcache_clean_inval_poc);", 1)
         flush_c.write_text(txt, encoding="utf-8")
         print("  [SPECIAL] dcache_clean_inval_poc -> arch/arm64/mm/flush.c")
+        special_added.append(("dcache_clean_inval_poc", "arch/arm64/mm/flush.c"))
 
     # 3. __arm64_sys_close -> fs/open.c, __arm64_sys_setns -> kernel/nsproxy.c,
     #    __arm64_sys_unshare -> kernel/fork.c
@@ -407,39 +440,40 @@ def apply_special_exports(common_dir: Path) -> None:
             raise SystemExit(f"ERROR: Could not locate {macro_anchor} in {rel}")
         p.write_text(ensure_export_include("".join(lines)), encoding="utf-8")
         print(f"  [SPECIAL] {sym} -> {rel}")
+        special_added.append((sym, rel))
+
+    return special_added
 
 
 def collect_existing_exports(common_dir: Path) -> set[str]:
-    exported = set()
+    exported: set[str] = set()
     for subdir in SEARCH_SUBDIRS:
         base = common_dir / subdir
         if not base.is_dir():
             continue
         for root, dirs, files in os.walk(base):
-            # Prune non-arm64 arches or kunit/tests
             rel_root = os.path.relpath(root, common_dir)
-            if "kernelsu" in rel_root or "kunit" in rel_root:
+            if "kernelsu" in rel_root or "kunit" in rel_root or "selftest" in rel_root:
                 dirs[:] = []
                 continue
             for fn in files:
                 if not fn.endswith((".c", ".S", ".h")):
+                    continue
+                if fn.endswith(("_test.c", "-test.c")):
                     continue
                 fp = os.path.join(root, fn)
                 try:
                     content = open(fp, "r", encoding="utf-8", errors="ignore").read()
                 except OSError:
                     continue
+                content = strip_if_zero_blocks(content)
                 for m in EXPORT_RE.finditer(content):
                     exported.add(m.group(1))
     return exported
 
 
 def insert_export_in_c_file(filepath: Path, sym: str) -> bool:
-    """
-    Find top-level (col 0) non-static definition of `sym` (function or global var)
-    and insert `EXPORT_SYMBOL_GPL(sym);` immediately after its closing `}` or `;`.
-    Returns True if inserted.
-    """
+    """Find top-level (col 0) non-static definition of `sym` and insert EXPORT_SYMBOL_GPL."""
     txt = filepath.read_text(encoding="utf-8", errors="ignore")
     if re.search(rf"\bEXPORT_SYMBOL(?:_GPL|_NS|_NS_GPL|_NOKASAN)?\s*\(\s*{re.escape(sym)}\b", txt):
         return True
@@ -451,21 +485,18 @@ def insert_export_in_c_file(filepath: Path, sym: str) -> bool:
         rf"^(?!static\b|extern\b|typedef\b|#|//|/\*|\s).*?(?:[\s\*]){re.escape(sym)}\s*(?:__[a-zA-Z0-9_]+(?:\([^)]*\))?\s*)*(?:=|;)"
     )
 
-    # Pass 1: Look for a top-level function definition
+    # Pass 1: top-level function definition
     for i in range(n):
         line = lines[i]
         if not line or line[0].isspace() or line.startswith(("#", "//", "/*", "static ", "extern ", "typedef ")):
             continue
         if not sym_func_re.search(line):
             continue
-        # Reject if the previous line was `static ...` return type
         if i > 0 and re.match(r"^(?:static|extern|typedef)\b", lines[i - 1]):
             continue
-        # Reject lines like `if (sym(...))` (indented already filtered, also reject macro calls/assignments)
         if "=" in line.split(sym, 1)[0]:
             continue
 
-        # Walk forward to match parameter parentheses and see if body starts with `{`
         paren_depth = 0
         seen_open = False
         body_open_line = None
@@ -492,7 +523,6 @@ def insert_export_in_c_file(filepath: Path, sym: str) -> bool:
         if is_prototype or body_open_line is None:
             continue
 
-        # Handle single-line body (`int foo(void) { return 0; }`) or multi-line body ending at col 0 `}`
         body_tail = lines[body_open_line].split("{", 1)[1].split("//", 1)[0].strip()
         if body_tail.endswith("}"):
             lines.insert(body_open_line + 1, f"EXPORT_SYMBOL_GPL({sym});\n")
@@ -505,20 +535,18 @@ def insert_export_in_c_file(filepath: Path, sym: str) -> bool:
                 filepath.write_text(ensure_export_include("".join(lines)), encoding="utf-8")
                 return True
 
-    # Pass 2: Look for a top-level global variable definition
+    # Pass 2: top-level global variable definition
     for i in range(n):
         line = lines[i]
         if not sym_var_re.match(line):
             continue
         if "(" in line.split("=", 1)[0]:
             continue
-        # Single-line declaration/definition ending with `;`
         stripped = line.split("//", 1)[0].strip()
         if stripped.endswith(";"):
             lines.insert(i + 1, f"EXPORT_SYMBOL_GPL({sym});\n")
             filepath.write_text(ensure_export_include("".join(lines)), encoding="utf-8")
             return True
-        # Multi-line initializer ending with `};` at col 0
         if "{" in line:
             for end in range(i + 1, n):
                 if lines[end].startswith("};"):
@@ -530,19 +558,20 @@ def insert_export_in_c_file(filepath: Path, sym: str) -> bool:
 
 
 def main() -> None:
-    if len(sys.argv) != 2:
-        raise SystemExit(f"Usage: {sys.argv[0]} <common_dir>")
+    if len(sys.argv) not in (2, 3):
+        raise SystemExit(f"Usage: {sys.argv[0]} <common_dir> [added_exports_out]")
     common_dir = Path(sys.argv[1]).resolve()
+    out_file = sys.argv[2] if len(sys.argv) == 3 else os.environ.get("KSU_ADDED_EXPORTS_FILE", "").strip()
+
     if not (common_dir / "Makefile").is_file():
         raise SystemExit(f"ERROR: Not a Linux kernel tree: {common_dir}")
 
     print("=== Exporting required internal kernel symbols for CONFIG_KSU=m ===")
-    apply_special_exports(common_dir)
+    special_added = apply_special_exports(common_dir)
 
     exported = collect_existing_exports(common_dir)
     print(f"Found {len(exported)} already-exported symbols in common/")
 
-    # Build index of all candidate .c files once
     all_c_files: list[Path] = []
     for subdir in SEARCH_SUBDIRS:
         base = common_dir / subdir
@@ -557,14 +586,16 @@ def main() -> None:
                 if fn.endswith(".c") and not fn.endswith(("_test.c", "-test.c")):
                     all_c_files.append(Path(root) / fn)
 
-    added = []
-    skipped_inline_or_missing = []
+    added: list[tuple[str, str]] = []
+    already_present = 0
+    missing: list[str] = []
 
-    for sym in CANDIDATE_SYMBOLS:
+    for sym in REQUIRED_SYMBOLS:
         if sym in exported:
+            already_present += 1
             continue
 
-        # Try preferred file first
+        # Try exact Linux 6.18 preferred file first
         pref = PREFERRED_FILES.get(sym)
         if pref:
             fp = common_dir / pref
@@ -573,7 +604,7 @@ def main() -> None:
                 exported.add(sym)
                 continue
 
-        # Fallback: scan core .c files containing sym
+        # Deterministic fallback scan in case upstream 6.18.x moves a definition
         found = False
         for fp in all_c_files:
             try:
@@ -589,16 +620,35 @@ def main() -> None:
                 found = True
                 break
         if not found:
-            skipped_inline_or_missing.append(sym)
+            missing.append(sym)
 
-    print(f"=== Exported {len(added)} additional symbols via EXPORT_SYMBOL_GPL ===")
+    print(
+        f"=== Symbol export summary: already_exported={already_present}, "
+        f"newly_exported={len(added)}, special={len(special_added)}, missing={len(missing)} ==="
+    )
     for sym, rel in added:
         print(f"  [EXPORTED] {sym} -> {rel}")
 
-    if skipped_inline_or_missing:
-        print(f"=== Skipped {len(skipped_inline_or_missing)} inline/macro/arch-asm candidates ===")
-        for sym in skipped_inline_or_missing:
-            print(f"  [SKIP] {sym}")
+    if missing:
+        print("ERROR: Required kernel symbol(s) neither already exported nor found in common/:", file=sys.stderr)
+        for sym in missing:
+            print(f"  [MISSING] {sym}", file=sys.stderr)
+        raise SystemExit(1)
+
+    all_newly_added = sorted({sym for sym, _ in special_added} | {sym for sym, _ in added})
+    if out_file:
+        out_path = Path(out_file)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text("\n".join(all_newly_added) + "\n", encoding="utf-8")
+        print(f"Wrote {len(all_newly_added)} newly exported symbol names to {out_path}")
+
+    # Emit compact diff of common/ edits for CI log auditing
+    if (common_dir / ".git").exists():
+        print("=== git diff -U2 in common/ (symbol exports) ===")
+        subprocess.run(
+            ["git", "-C", str(common_dir), "diff", "-U2", "--", ":!drivers/kernelsu"],
+            check=False,
+        )
 
 
 if __name__ == "__main__":

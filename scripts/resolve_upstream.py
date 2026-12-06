@@ -4,12 +4,20 @@ whether a new Kleaf + KernelSU LKM build is required.
 
 Design guarantees:
 - Strictly follows official GrapheneOS Stable channel (never Alpha/Beta/Preview).
-- Always resolves to an exact 10-digit kernel_pixel tag + 40-char commit SHA.
+- Supports all 10-digit GrapheneOS release tags (including same-day hotfixes
+  such as YYYYMMDD01/02; never hardcodes endswith("00")).
+- Uses GrapheneOS/platform_manifest (device_google_laguna-kernels_6.18 — Pixel 10
+  muzel's authoritative prebuilt kernel repo) as the source of truth so an Alpha
+  kernel_pixel tag is NEVER mismatched onto a Stable OS release.
+- Handles mid-week userland-only hotfixes cleanly by walking back up to 10
+  platform_manifest tags to find an exact 40-char laguna-kernels_6.18 SHA match
+  with an existing kernel_pixel tag (Fail-Closed if none matches or if upstream
+  moves Pixel 10 off Linux 6.18).
 - Keeps tiann/KernelSU pinned to an audited SHA (never blindly follows main HEAD),
   while reporting any newer official KernelSU GitHub Release in the summary.
 - Deduplicates builds via deterministic tag:
     muzel-<kernel_pixel_tag>-ksu-<ksu_version>-<scripts_sha8>
-  against existing GitHub Releases (and the locally verified baseline tag).
+  hashing ONLY an explicit allowlist of kernel-build-affecting scripts.
 """
 
 from __future__ import annotations
@@ -22,13 +30,34 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 
 DEFAULT_KSU_SHA = "4fa3fc726a2f21a62c6a13601027ec32bdc2ff57"
 DEFAULT_KSU_VERSION = "32747"
-BASELINE_SKIP_TAG = "2026113000"
+
+# Pixel 10 (frankel / muzel) authoritative prebuilt kernel repo in platform_manifest
+LAGUNA_KERNEL_PROJECT = "device_google_laguna-kernels_6.18"
+LAGUNA_KERNEL_PATH = "device/google/laguna-kernels/6.18"
+LAGUNA_KERNEL_PREFIX = "device_google_laguna-kernels_"
+
+# Explicit allowlist: ONLY scripts whose changes alter kernel/ksuinit build outputs.
+# Editing resolve_upstream.py, offline_patch_ota.sh, docs, or lint workflows will
+# never trigger an unnecessary 70-minute Kleaf rebuild.
+BUILD_AFFECTING_SCRIPTS = (
+    "build_ksuinit.sh",
+    "export_ksu_symbols.py",
+    "integrate_ksu.sh",
+    "patch_ksu_mte.py",
+    "verify_and_package.sh",
+)
 
 TAG_RE = re.compile(r"^[0-9]{10}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+PREBUILT_REV_RE = re.compile(r"(?:^|\b)prebuilt_kernel_rev=([0-9a-f]{40})\b", re.M)
+KERNEL_TAG_RE = re.compile(r"(?:^|\b)kernel_pixel_tag=([0-9]{10})\b", re.M)
+KERNEL_SHA_RE = re.compile(r"(?:^|\b)kernel_pixel_sha=([0-9a-f]{40})\b", re.M)
+KSU_SHA_RE = re.compile(r"(?:^|\b)ksu_sha=([0-9a-f]{40})\b", re.M)
+KSU_VER_RE = re.compile(r"(?:^|\b)ksu_version=([0-9]+)\b", re.M)
 
 
 def http_get(url: str, headers: dict | None = None, allow_404: bool = False):
@@ -56,9 +85,9 @@ def http_get(url: str, headers: dict | None = None, allow_404: bool = False):
     raise RuntimeError(f"Failed fetching {url}: {last_err}")
 
 
-def gh_headers() -> dict:
+def gh_headers(raw: bool = False) -> dict:
     hdrs = {
-        "Accept": "application/vnd.github+json",
+        "Accept": "application/vnd.github.raw+json" if raw else "application/vnd.github+json",
         "User-Agent": "pixel10-gos-2b-kernel-ci",
         "X-GitHub-Api-Version": "2022-11-28",
     }
@@ -77,7 +106,7 @@ def fetch_frankel_stable() -> str:
         )
         overview = json.loads(raw)
         ver = str(overview["frankel"]["stable"]).strip()
-        if TAG_RE.match(ver) and ver.endswith("00"):
+        if TAG_RE.match(ver):
             return ver
         raise RuntimeError(f"Unexpected frankel.stable in overview.json: {ver!r}")
     except Exception as primary_err:
@@ -89,16 +118,63 @@ def fetch_frankel_stable() -> str:
         headers={"User-Agent": "pixel10-gos-2b-kernel-ci"},
     )
     first_tok = raw.strip().split()[0] if raw.strip() else ""
-    if not (TAG_RE.match(first_tok) and first_tok.endswith("00")):
+    if not TAG_RE.match(first_tok):
         raise RuntimeError(f"Invalid frankel-stable token: {first_tok!r}")
     return first_tok
 
 
-def deref_tag_sha(repo: str, tag: str) -> str:
-    _, raw = http_get(
+def parse_laguna_kernel_rev(xml_text: str, manifest_tag: str) -> str:
+    """Extract the 40-char revision of device_google_laguna-kernels_6.18.
+
+    Fail-Closed with an explicit major-kernel-jump alert if GrapheneOS moves
+    Pixel 10 (laguna) to a newer kernel series such as 6.19+.
+    """
+    root = ET.fromstring(xml_text)
+    other_laguna: list[str] = []
+    for proj in root.findall("project"):
+        name = proj.attrib.get("name", "").strip()
+        path = proj.attrib.get("path", "").strip()
+        if name == LAGUNA_KERNEL_PROJECT or path == LAGUNA_KERNEL_PATH:
+            rev = proj.attrib.get("revision", "").strip().lower()
+            if not SHA_RE.match(rev):
+                raise RuntimeError(
+                    f"platform_manifest@{manifest_tag}: {LAGUNA_KERNEL_PROJECT} has non-SHA revision {rev!r}"
+                )
+            return rev
+        if name.startswith(LAGUNA_KERNEL_PREFIX):
+            other_laguna.append(name)
+
+    if other_laguna:
+        raise RuntimeError(
+            f"MAJOR KERNEL BRANCH CHANGE in platform_manifest@{manifest_tag}: "
+            f"{LAGUNA_KERNEL_PROJECT} was replaced by {sorted(other_laguna)}. "
+            "Stop and adapt CI build scripts before building!"
+        )
+    raise RuntimeError(
+        f"Project {LAGUNA_KERNEL_PROJECT} not found in GrapheneOS/platform_manifest@{manifest_tag}/default.xml"
+    )
+
+
+def fetch_manifest_laguna_rev(manifest_tag: str, allow_404: bool = False) -> str | None:
+    # Use application/vnd.github.raw+json so files > 1 MiB never truncate
+    status, xml_text = http_get(
+        f"https://api.github.com/repos/GrapheneOS/platform_manifest/contents/default.xml?ref=refs/tags/{manifest_tag}",
+        headers=gh_headers(raw=True),
+        allow_404=allow_404,
+    )
+    if status == 404:
+        return None
+    return parse_laguna_kernel_rev(xml_text, manifest_tag)
+
+
+def deref_tag_sha(repo: str, tag: str, allow_404: bool = False) -> str | None:
+    status, raw = http_get(
         f"https://api.github.com/repos/{repo}/git/ref/tags/{tag}",
         headers=gh_headers(),
+        allow_404=allow_404,
     )
+    if status == 404:
+        return None
     obj = json.loads(raw)["object"]
     if obj["type"] == "tag":
         _, tag_raw = http_get(obj["url"], headers=gh_headers())
@@ -111,24 +187,100 @@ def deref_tag_sha(repo: str, tag: str) -> str:
     return sha
 
 
-def find_matching_kernel_tag(stable_ver: str) -> str:
-    _, raw = http_get(
-        "https://api.github.com/repos/GrapheneOS/kernel_pixel/tags?per_page=40",
-        headers=gh_headers(),
-    )
-    tags = [
-        t["name"]
-        for t in json.loads(raw)
-        if TAG_RE.match(t.get("name", "")) and t["name"].endswith("00")
-    ]
-    if not tags:
-        raise RuntimeError("No valid 10-digit tags found in GrapheneOS/kernel_pixel")
-    candidates = sorted((t for t in tags if int(t) <= int(stable_ver)), key=int, reverse=True)
-    if not candidates:
-        raise RuntimeError(
-            f"No GrapheneOS/kernel_pixel tag <= frankel-stable ({stable_ver}); available={tags[:10]}"
+def list_prior_manifest_tags(target_ver: str, limit: int = 10) -> list[str]:
+    """Return up to `limit` 10-digit platform_manifest tags strictly older than target_ver."""
+    year = int(target_ver[:4])
+    years = [year] if int(target_ver[4:6]) > 1 else [year, year - 1]
+    tags: set[str] = set()
+    for y in years:
+        status, raw = http_get(
+            f"https://api.github.com/repos/GrapheneOS/platform_manifest/git/matching-refs/tags/{y}",
+            headers=gh_headers(),
+            allow_404=True,
         )
-    return candidates[0]
+        if status != 200 or not raw.strip():
+            continue
+        for item in json.loads(raw):
+            name = item.get("ref", "").rsplit("/", 1)[-1]
+            if TAG_RE.match(name) and int(name) < int(target_ver):
+                tags.add(name)
+    return sorted(tags, key=int, reverse=True)[:limit]
+
+
+def find_reusable_release(
+    repo: str,
+    prebuilt_kernel_rev: str,
+    ksu_sha: str,
+    ksu_version: str,
+    scripts_sha8: str,
+) -> dict | None:
+    """Check recent published Releases for one matching the exact laguna kernel SHA & build config."""
+    if not repo:
+        return None
+    status, raw = http_get(
+        f"https://api.github.com/repos/{repo}/releases?per_page=15",
+        headers=gh_headers(),
+        allow_404=True,
+    )
+    if status != 200 or not raw.strip():
+        return None
+
+    for rel in json.loads(raw):
+        if rel.get("draft"):
+            continue
+        rel_tag = str(rel.get("tag_name", "")).strip()
+        body = str(rel.get("body", "") or "")
+        m_rev = PREBUILT_REV_RE.search(body)
+        if not m_rev or m_rev.group(1) != prebuilt_kernel_rev:
+            continue
+        # Ensure release matches current KernelSU SHA/version & build-script hash
+        if not rel_tag.endswith(f"-ksu-{ksu_version}-{scripts_sha8}"):
+            continue
+        m_ksu = KSU_SHA_RE.search(body)
+        if m_ksu and m_ksu.group(1) != ksu_sha:
+            continue
+        m_kt = KERNEL_TAG_RE.search(body)
+        m_ks = KERNEL_SHA_RE.search(body)
+        if m_kt and m_ks:
+            return {
+                "release_tag": rel_tag,
+                "kernel_pixel_tag": m_kt.group(1),
+                "kernel_pixel_sha": m_ks.group(1),
+            }
+    return None
+
+
+def resolve_kernel_via_manifest(
+    frankel_stable: str,
+    prebuilt_kernel_rev: str,
+) -> tuple[str, str, str]:
+    """Resolve exact GrapheneOS/kernel_pixel (tag, sha, source_mode) with zero Alpha drift.
+
+    1. Direct exact tag lookup: GrapheneOS/kernel_pixel@<frankel_stable>.
+    2. If missing (e.g. userland-only hotfix), walk back up to 10 prior
+       platform_manifest tags while device_google_laguna-kernels_6.18 revision
+       is BIT-FOR-BIT EQUAL to prebuilt_kernel_rev until an exact kernel_pixel
+       tag is found.
+    3. Fail-Closed if none exists — NEVER guess using `<= stable_ver`.
+    """
+    exact_sha = deref_tag_sha("GrapheneOS/kernel_pixel", frankel_stable, allow_404=True)
+    if exact_sha:
+        return frankel_stable, exact_sha, "exact"
+
+    for prior_tag in list_prior_manifest_tags(frankel_stable, limit=10):
+        prior_rev = fetch_manifest_laguna_rev(prior_tag, allow_404=True)
+        if prior_rev != prebuilt_kernel_rev:
+            # Walked past the kernel boundary; older releases use a different kernel
+            break
+        prior_kp_sha = deref_tag_sha("GrapheneOS/kernel_pixel", prior_tag, allow_404=True)
+        if prior_kp_sha:
+            return prior_tag, prior_kp_sha, "manifest-matched"
+
+    raise RuntimeError(
+        f"Fail-Closed: GrapheneOS/kernel_pixel has no exact tag for frankel-stable={frankel_stable} "
+        f"and no prior platform_manifest tag sharing {LAGUNA_KERNEL_PROJECT}={prebuilt_kernel_rev} "
+        "has a kernel_pixel tag. Verify upstream manually and trigger via workflow_dispatch."
+    )
 
 
 def fetch_latest_ksu_release() -> str:
@@ -144,20 +296,17 @@ def fetch_latest_ksu_release() -> str:
 
 
 def compute_scripts_sha8(scripts_dir: str) -> str:
+    """Hash ONLY the explicit allowlist of kernel/ksuinit build-affecting scripts."""
     h = hashlib.sha256()
-    for root, dirs, files in os.walk(scripts_dir):
-        dirs.sort()
-        for fn in sorted(files):
-            # Exclude the update-checker itself so check-only edits never force a kernel rebuild
-            if fn == "resolve_upstream.py":
-                continue
-            full = os.path.join(root, fn)
-            rel = os.path.relpath(full, scripts_dir).replace(os.sep, "/")
-            h.update(rel.encode("utf-8"))
-            h.update(b"\x00")
-            with open(full, "rb") as fh:
-                h.update(fh.read())
-            h.update(b"\x00")
+    for rel in BUILD_AFFECTING_SCRIPTS:
+        full = os.path.join(scripts_dir, rel)
+        if not os.path.isfile(full):
+            raise RuntimeError(f"Missing required build-affecting script for scripts_sha8: {full}")
+        h.update(rel.encode("utf-8"))
+        h.update(b"\x00")
+        with open(full, "rb") as fh:
+            h.update(fh.read())
+        h.update(b"\x00")
     return h.hexdigest()[:8]
 
 
@@ -186,48 +335,100 @@ def main() -> int:
     if not ksu_version.isdigit() or int(ksu_version) < 30000:
         raise SystemExit(f"ERROR: Invalid ksu_version: {ksu_version!r}")
 
+    scripts_sha8 = compute_scripts_sha8(scripts_dir)
+    ksu_latest_release = fetch_latest_ksu_release()
+
     if input_tag:
         if not TAG_RE.match(input_tag):
             raise SystemExit(f"ERROR: Invalid kernel_pixel_tag: {input_tag!r}")
         frankel_stable = input_tag
         kernel_pixel_tag = input_tag
         kernel_pixel_sha = deref_tag_sha("GrapheneOS/kernel_pixel", kernel_pixel_tag)
+        if not kernel_pixel_sha:
+            raise SystemExit(f"ERROR: Tag {kernel_pixel_tag} not found in GrapheneOS/kernel_pixel")
         if input_sha and input_sha != kernel_pixel_sha:
             raise SystemExit(
                 f"ERROR: Provided kernel_pixel_sha ({input_sha}) != actual tag SHA ({kernel_pixel_sha})"
             )
+        prebuilt_kernel_rev = fetch_manifest_laguna_rev(input_tag, allow_404=True) or "manual"
+        kernel_source_mode = "manual"
+        release_tag = f"muzel-{kernel_pixel_tag}-ksu-{ksu_version}-{scripts_sha8}"
+
+        if force_build:
+            should_build = True
+            reason = "force_build=true requested"
+        elif release_exists(repo, release_tag):
+            should_build = False
+            reason = f"GitHub Release {release_tag} already exists"
+        else:
+            should_build = True
+            reason = f"manual target {release_tag}"
     else:
         frankel_stable = fetch_frankel_stable()
-        kernel_pixel_tag = find_matching_kernel_tag(frankel_stable)
-        kernel_pixel_sha = deref_tag_sha("GrapheneOS/kernel_pixel", kernel_pixel_tag)
+        prebuilt_kernel_rev = fetch_manifest_laguna_rev(frankel_stable)
+        assert prebuilt_kernel_rev is not None
 
-    scripts_sha8 = compute_scripts_sha8(scripts_dir)
-    release_tag = f"muzel-{kernel_pixel_tag}-ksu-{ksu_version}-{scripts_sha8}"
-    ksu_latest_release = fetch_latest_ksu_release()
-
-    if force_build:
-        should_build = True
-        reason = "force_build=true requested"
-    elif (
-        not input_tag
-        and kernel_pixel_tag == BASELINE_SKIP_TAG
-        and ksu_sha == DEFAULT_KSU_SHA
-    ):
-        should_build = False
-        reason = f"baseline {BASELINE_SKIP_TAG} already built and verified; waiting for newer frankel-stable"
-    elif release_exists(repo, release_tag):
-        should_build = False
-        reason = f"GitHub Release {release_tag} already exists"
-    else:
-        should_build = True
-        reason = f"new target {release_tag} (frankel-stable={frankel_stable})"
+        # Fast-path: if exact kernel_pixel tag does not exist and an existing Release
+        # already built this exact laguna-kernels_6.18 SHA + KSU + scripts, skip cleanly.
+        exact_sha = deref_tag_sha("GrapheneOS/kernel_pixel", frankel_stable, allow_404=True)
+        if exact_sha:
+            kernel_pixel_tag = frankel_stable
+            kernel_pixel_sha = exact_sha
+            kernel_source_mode = "exact"
+            release_tag = f"muzel-{kernel_pixel_tag}-ksu-{ksu_version}-{scripts_sha8}"
+            if force_build:
+                should_build = True
+                reason = "force_build=true requested"
+            elif release_exists(repo, release_tag):
+                should_build = False
+                reason = f"GitHub Release {release_tag} already exists"
+            else:
+                should_build = True
+                reason = f"new target {release_tag} (frankel-stable={frankel_stable})"
+        else:
+            reusable = None if force_build else find_reusable_release(
+                repo, prebuilt_kernel_rev, ksu_sha, ksu_version, scripts_sha8
+            )
+            if reusable:
+                kernel_pixel_tag = reusable["kernel_pixel_tag"]
+                kernel_pixel_sha = reusable["kernel_pixel_sha"]
+                release_tag = reusable["release_tag"]
+                kernel_source_mode = "userland-only-reuse"
+                should_build = False
+                reason = (
+                    f"userland-only GrapheneOS stable update ({frankel_stable}); "
+                    f"{LAGUNA_KERNEL_PROJECT}={prebuilt_kernel_rev[:12]} unchanged; "
+                    f"reuse Release {release_tag} with --allow-userland-only-reuse"
+                )
+            else:
+                kernel_pixel_tag, kernel_pixel_sha, kernel_source_mode = resolve_kernel_via_manifest(
+                    frankel_stable, prebuilt_kernel_rev
+                )
+                release_tag = f"muzel-{kernel_pixel_tag}-ksu-{ksu_version}-{scripts_sha8}"
+                if force_build:
+                    should_build = True
+                    reason = f"force_build=true requested ({kernel_source_mode})"
+                elif release_exists(repo, release_tag):
+                    should_build = False
+                    reason = (
+                        f"userland-only GrapheneOS stable update ({frankel_stable}); "
+                        f"matching kernel Release {release_tag} already exists"
+                    )
+                else:
+                    should_build = True
+                    reason = (
+                        f"new target {release_tag} via {kernel_source_mode} "
+                        f"(frankel-stable={frankel_stable}, laguna={prebuilt_kernel_rev[:12]})"
+                    )
 
     outputs = {
         "should_build": "true" if should_build else "false",
         "reason": reason,
         "frankel_stable": frankel_stable,
+        "prebuilt_kernel_rev": prebuilt_kernel_rev,
         "kernel_pixel_tag": kernel_pixel_tag,
         "kernel_pixel_sha": kernel_pixel_sha,
+        "kernel_source_mode": kernel_source_mode,
         "ksu_sha": ksu_sha,
         "ksu_version": ksu_version,
         "scripts_sha8": scripts_sha8,
@@ -251,9 +452,11 @@ def main() -> int:
             fh.write("| Field | Value |\n| :--- | :--- |\n")
             fh.write(f"| Decision | **{'BUILD' if should_build else 'SKIP'}** ({reason}) |\n")
             fh.write(f"| GrapheneOS `frankel-stable` | `{frankel_stable}` |\n")
-            fh.write(f"| `GrapheneOS/kernel_pixel` | `{kernel_pixel_tag}` (`{kernel_pixel_sha}`) |\n")
+            fh.write(f"| `{LAGUNA_KERNEL_PROJECT}` | `{prebuilt_kernel_rev}` |\n")
+            fh.write(f"| `GrapheneOS/kernel_pixel` | `{kernel_pixel_tag}` (`{kernel_pixel_sha}`, mode=`{kernel_source_mode}`) |\n")
             fh.write(f"| Pinned `tiann/KernelSU` | `{ksu_sha}` (`KSU_VERSION={ksu_version}`) |\n")
             fh.write(f"| Latest `tiann/KernelSU` Release | `{ksu_latest_release}` (informational) |\n")
+            fh.write(f"| Build Scripts Hash (allowlist) | `{scripts_sha8}` |\n")
             fh.write(f"| Target Release Tag | `{release_tag}` |\n\n")
 
     return 0

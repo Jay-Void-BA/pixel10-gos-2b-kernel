@@ -204,6 +204,10 @@ PY
 
 echo "=== 9. Export internal kernel symbols needed by CONFIG_KSU=m under CONFIG_MODULE_SIG_FORCE=y ==="
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-python3 "${SCRIPT_DIR}/export_ksu_symbols.py" "${COMMON_DIR}"
+if [[ -n "${KSU_ADDED_EXPORTS_FILE:-}" ]]; then
+  python3 "${SCRIPT_DIR}/export_ksu_symbols.py" "${COMMON_DIR}" "${KSU_ADDED_EXPORTS_FILE}"
+else
+  python3 "${SCRIPT_DIR}/export_ksu_symbols.py" "${COMMON_DIR}"
+fi
 
 echo "=== Integration complete ==="

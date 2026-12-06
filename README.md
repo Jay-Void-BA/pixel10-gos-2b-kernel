@@ -2,39 +2,48 @@
 
 Reproducible GitHub Actions kernel builder for **Google Pixel 10 (`frankel` / Tensor G5 `muzel`, Linux 6.18 `-4k`)** running GrapheneOS Android 17 with upstream `tiann/KernelSU` compiled in-tree as a Loadable Kernel Module (`CONFIG_KSU=m`).
 
-## Security & Supply-Chain Principles
+## Security & Supply-Chain Guarantees
 
-- **Zero private keys in CI**: This repository and its GitHub Actions workflows never store, accept, or access AVB (`avb.key`) or OTA (`ota.key`) signing keys. CI produces only unsigned partition images, signed `.ko` modules (signed with Kleaf's ephemeral per-build RSA-4096 module key whose private half is discarded inside the runner), and a `SHA256SUMS.txt` manifest. All `init_boot` patching and OTA/AVB re-signing occur offline on a local workstation.
-- **Strict SHA pinning**:
-  - `GrapheneOS/kernel_pixel` is pinned to exact Release Tag + 40-char Commit SHA (never tracking force-pushed branches such as `17-qpr2-muzel`).
-  - `tiann/KernelSU` is pinned to a 40-char Commit SHA containing Android 17 / 6.18 fixes (`ANDROID_GKI_VFS_internal` namespace import and SELinux kallsyms resolution).
-  - All third-party GitHub Actions are pinned to 40-char Commit SHAs.
-- **Hardening preserved**: Retains upstream GrapheneOS `CONFIG_MODULE_SIG_FORCE=y`, `CONFIG_RANDSTRUCT_FULL=y`, `CONFIG_CFI=y`, `CONFIG_KASAN_HW_TAGS=y`, `CONFIG_INIT_ON_FREE_DEFAULT_ON=y`, `CONFIG_RUST=y`, `CONFIG_ANDROID_BINDER_IPC_RUST=m`, `CONFIG_LOCALVERSION="-4k"`, and explicitly disables `CONFIG_KSU_DEBUG`.
+- **Zero private keys in CI**: This repository and its workflows never store, accept, or access AVB (`avb.key`) or OTA (`ota.key`) signing keys. All `.ko` modules are signed with Kleaf's ephemeral per-build RSA-4096 key (discarded inside the runner); all `init_boot` patching and OTA/AVB re-signing happen offline via [`scripts/offline_patch_ota.sh`](scripts/offline_patch_ota.sh).
+- **Cryptographic upstream & build verification**:
+  - `GrapheneOS/kernel_pixel` tags are verified via **`git tag -v` SSH Ed25519 signature** against static official [`keys/grapheneos_allowed_signers`](keys/grapheneos_allowed_signers), plus exact 40-char Commit SHA matching.
+  - `GrapheneOS/platform_manifest` (`device_google_laguna-kernels_6.18`, Pixel 10 `muzel`'s authoritative prebuilt kernel repo) prevents Alpha/Beta kernel contamination onto Stable releases, supports non-`00` hotfix tags (`YYYYMMDD01`), and fails closed on major kernel jumps (e.g. `6.18 → 6.19`).
+  - `tiann/KernelSU` is pinned to an audited 40-char Commit SHA (never auto-tracking `main`), compiled with pinned Rust toolchain (`1.100.1` + `--locked`) and Android NDK r29/r28/r27 (never `--allow-multiple-definition` on PID 1 `ksuinit`).
+  - All third-party GitHub Actions are pinned to 40-char Commit SHAs (enforced automatically by [`.github/workflows/ci-lint.yml`](.github/workflows/ci-lint.yml) and kept current by [`.github/dependabot.yml`](.github/dependabot.yml)).
+  - Every flat `.ko` module (~407 modules) undergoes full **OpenSSL CMS PKCS#7 cryptographic verification** against `signing_key.x509` (asserted RSA-4096 + SHA-256), `Image.lz4` embedded certificate homogeneity (`count=1`), unified single `RANDSTRUCT` `vermagic` seed verification, and `rust_binder.ko` presence checks.
+  - Published Release assets receive **GitHub Artifact Build Provenance Attestations** (`actions/attest-build-provenance`), verifiable locally via `gh attestation verify`.
+- **Hardening preserved**: Enforces 24 GrapheneOS kernel security assertions (`CONFIG_KSU=m`, `# CONFIG_KSU_DEBUG is not set`, `CONFIG_MODULE_SIG_FORCE=y`, `CONFIG_MODULE_SIG_SHA256=y`, `CONFIG_MODULE_SIG_KEY_TYPE_RSA=y`, `CONFIG_RANDSTRUCT_FULL=y`, `CONFIG_CFI=y`, `CONFIG_CFI_ICALL_NORMALIZE_INTEGERS=y`, `CONFIG_KASAN_HW_TAGS=y`, `CONFIG_ARM64_MTE=y`, `CONFIG_ARM64_PTR_AUTH=y`, `CONFIG_ARM64_PTR_AUTH_KERNEL=y`, `CONFIG_ARM64_BTI=y`, `CONFIG_ARM64_BTI_KERNEL=y`, `CONFIG_INIT_ON_FREE_DEFAULT_ON=y`, `CONFIG_INIT_STACK_ALL_ZERO=y`, `CONFIG_SLAB_FREELIST_HARDENED=y`, `CONFIG_FORTIFY_SOURCE=y`, `CONFIG_HARDENED_USERCOPY=y`, `CONFIG_HARDENED_USERCOPY_DEFAULT_ON=y`, `CONFIG_RUST=y`, `CONFIG_ANDROID_BINDER_IPC_RUST=m`, `CONFIG_LOCALVERSION="-4k"`), plus ARM64 MTE user-pointer tag preservation (`scripts/patch_ksu_mte.py`) and boot-time `--force-feature adb_root=0` in Phase 2.
 
 ## Default Pinned Baseline
 
 | Component | Pin |
 | :--- | :--- |
-| GrapheneOS OTA / `kernel_pixel` Tag | `2026113000` (`d31fb380a0627471bcf0d90baa8a20e136159800`) |
-| `kernel_common-6.18` (via manifest) | `58c6344cf6c2103321b60b3bc50c5e5a6db7e6e5` |
-| `kernel_build` (via manifest) | `5720ea70c1823c44acb7703edc68be3946312880` |
-| `tiann/KernelSU` | `4fa3fc726a2f21a62c6a13601027ec32bdc2ff57` (`KSU_VERSION=32747`) |
-| Build target | `./build_muzel.sh` (`//private/devices/google/muzel:muzel/dist`) |
+| Upstream Stable Tracking | `releases.grapheneos.org/overview.json` (`frankel.stable`) + `platform_manifest` (`device_google_laguna-kernels_6.18`) |
+| `tiann/KernelSU` | `4fa3fc726a2f21a62c6a13601027ec32bdc2ff57` (`KSU_VERSION=32747`, UAPI v6) |
+| Rust Toolchain (`ksuinit`) | `1.100.1` (`cargo +1.100.1 build --locked`) |
+| Build Target | `./build_muzel.sh --notrim --nokmi_symbol_list_strict_mode --nokmi_symbol_list_violations_check` |
 
-## Automated Weekly Schedule
+## Workflows & CI/CD Maintenance
 
-The workflow [`.github/workflows/build-muzel-ksu.yml`](.github/workflows/build-muzel-ksu.yml) runs automatically **once a week** (Thursday 20:17 UTC / Friday 04:17 CST) and also supports manual `workflow_dispatch`:
+1. **[`.github/workflows/build-muzel-ksu.yml`](.github/workflows/build-muzel-ksu.yml)** (Weekly Thursday 20:17 UTC / Friday 04:17 CST + manual `workflow_dispatch`):
+   - `check-update` (`contents: read`): resolves `frankel-stable` via `platform_manifest`, handles userland-only updates and mid-week hotfixes without Alpha drift, and hashes only the explicit 5-script build allowlist (`scripts_sha8`).
+   - `build-muzel-ksu` (`contents: read`): builds signed-LKM-safe `ksuinit-aarch64`, SSH-verifies `GrapheneOS/kernel_pixel`, applies MTE & minimal symbol-export patches, runs Kleaf, executes full OpenSSL CMS + hardening + size + leak audits, and emits a failure diagnostic summary (`if: failure()`) on upstream drift.
+   - `publish-release` (`contents: write`, `id-token: write`, `attestations: write`): re-verifies `SHA256SUMS.txt` and zero private keys, generates SLSA build provenance attestations, and publishes a lean ~35 MiB GitHub Release.
+2. **[`.github/workflows/ci-lint.yml`](.github/workflows/ci-lint.yml)** (~20s guard on every `push` / `pull_request`): runs `shellcheck`, `py_compile`, offline Python unit tests (`tests/test_ci_scripts.py`), 40-char Action SHA-pinning check, `allowed_signers` fingerprint check, and zero-secret/zero-PII scan.
+3. **[`.github/dependabot.yml`](.github/dependabot.yml)**: weekly automated GitHub Actions updates preserving 40-char SHA pins.
 
-1. **`check-update`** (`contents: read`): queries official `releases.grapheneos.org/overview.json` for `frankel.stable`, resolves the matching `GrapheneOS/kernel_pixel` tag + 40-char commit SHA, computes a deterministic release tag `muzel-<kernel_tag>-ksu-<ksu_version>-<scripts_sha8>`, and skips cleanly if that release already exists (or matches the locally verified baseline).
-2. **`build-muzel-ksu`** (`contents: read`): runs only when an update is detected (or `force_build=true`), applying in-tree KernelSU integration, ARM64 MTE tag preservation (`scripts/patch_ksu_mte.py`), required kernel symbol exports (`scripts/export_ksu_symbols.py`), and signed-LKM-safe `ksuinit-aarch64` (`scripts/build_ksuinit.sh`).
-3. **`publish-release`** (`contents: write`): independently re-verifies `SHA256SUMS.txt` and zero private keys, then publishes permanent assets to GitHub Releases.
+## Release Outputs (~35 MiB Lean Payload)
 
-## Outputs
+Raw Kleaf `boot.img`, `vendor_kernel_boot.img`, `system_dlkm.img`, and `vendor_dlkm.img` are **intentionally omitted** because GrapheneOS `build_dist.sh` signs only flat `out/muzel/dist/*.ko` modules — publishing raw Kleaf images risks accidental-flash soft bricks under `CONFIG_MODULE_SIG_FORCE=y`.
 
-Each build uploads an Actions artifact (30-day retention) and publishes a GitHub Release containing:
+Each GitHub Release publishes:
+- `Image.lz4`, `dtb.img`, `dtbo.img`
+- `kernelsu.ko` (verified `marker_count=1`, OpenSSL CMS PKCS#7 valid)
+- `ksuinit-aarch64` (pure static aarch64 ELF, `0x4000` `PT_LOAD` alignment, zero kallsyms fallback)
+- `signed-modules.tar.zst` (all ~407 OpenSSL-CMS-verified flat `.ko` modules + `*.modules.load` / `blocklist` / `init.insmod.*.cfg`)
+- `signing_key.x509` (public DER certificate only, verified RSA-4096 + embedded in `Image.lz4`)
+- `muzel.config`, `KSU_SYMBOL_AUDIT.txt`, `BUILD_INFO.txt`, `SHA256SUMS.txt`
 
-- `boot.img`, `dtbo.img`, `vendor_kernel_boot.img`, `system_dlkm.img`, `vendor_dlkm.img`
-- `Image.lz4`, `dtb.img`
-- `kernelsu.ko` (verified to carry `~Module signature appended~` from the same build)
-- `signed-modules.tar.zst` (all flat `out/muzel/dist/*.ko` signed by the build's ephemeral key, `*.modules.load`, `*.blocklist`, `init.insmod.*.cfg`, `signing_key.x509` public cert, and `muzel.config`)
-- `SHA256SUMS.txt`
+## Offline Phase 2 Assembly & Anti-Brick SOP
+
+See [`docs/PHASE2_OFFLINE_SOP.md`](docs/PHASE2_OFFLINE_SOP.md) and [`scripts/offline_patch_ota.sh`](scripts/offline_patch_ota.sh).

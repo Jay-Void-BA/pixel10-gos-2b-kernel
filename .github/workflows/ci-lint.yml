@@ -1,0 +1,114 @@
+name: CI Lint, Unit Tests & Supply-Chain Guard
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    name: Shellcheck, Python unit tests, SHA-pin & secret guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Shell syntax and shellcheck audit
+        run: |
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
+          fi
+          for f in scripts/*.sh; do
+            echo "Checking ${f}..."
+            bash -n "${f}"
+            shellcheck -x "${f}"
+          done
+
+      - name: Python compile check and unit tests
+        run: |
+          set -euo pipefail
+          python3 -m py_compile scripts/*.py tests/*.py
+          python3 -m unittest discover -s tests -v
+
+      - name: Verify all GitHub Actions are pinned to 40-char Commit SHAs
+        run: |
+          python3 - <<'PY'
+          import glob, re, sys
+
+          pin_re = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
+          sha_re = re.compile(r"@[0-9a-f]{40}$")
+          bad = []
+          count = 0
+          for wf in sorted(glob.glob(".github/workflows/*.yml")):
+              for lineno, line in enumerate(open(wf, encoding="utf-8"), 1):
+                  m = pin_re.match(line)
+                  if not m:
+                      continue
+                  target = m.group(1)
+                  if target.startswith("./"):
+                      continue
+                  count += 1
+                  if not sha_re.search(target):
+                      bad.append(f"{wf}:{lineno}: {target}")
+          if bad:
+              print("ERROR: Unpinned GitHub Action reference(s):", file=sys.stderr)
+              for b in bad:
+                  print(" ", b, file=sys.stderr)
+              raise SystemExit(1)
+          print(f"[OK] All {count} GitHub Action reference(s) pinned to 40-char Commit SHAs")
+          PY
+
+      - name: Verify GrapheneOS official SSH allowed_signers key fingerprint
+        run: |
+          set -euo pipefail
+          FP="$(ssh-keygen -lf keys/grapheneos_allowed_signers | awk '{print $2}')"
+          EXPECTED="SHA256:AhgHif0mei+9aNyKLfMZBh2yptHdw/aN7Tlh/j2eFwM"
+          echo "GrapheneOS allowed_signers fingerprint: ${FP}"
+          if [[ "${FP}" != "${EXPECTED}" ]]; then
+            echo "ERROR: Unexpected allowed_signers fingerprint (expected ${EXPECTED})!" >&2
+            exit 1
+          fi
+
+      - name: Public repository zero-secret & zero-PII hygiene guard
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          forbidden_ext = (".pem", ".key", ".pk8", ".p12", ".jks", ".keystore")
+          forbidden_patterns = [
+              (re.compile(r"BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY"), "private key block"),
+              (re.compile(r"/Users/[A-Za-z0-9._-]+/"), "local macOS user path"),
+              (re.compile(r"/home/(?!runner\b)[A-Za-z0-9._-]+/"), "local Linux user path"),
+          ]
+          bad = []
+          for root, dirs, files in os.walk("."):
+              if ".git" in dirs:
+                  dirs.remove(".git")
+              for fn in sorted(files):
+                  path = os.path.join(root, fn)
+                  if fn.endswith(forbidden_ext):
+                      bad.append(f"{path}: forbidden secret extension")
+                      continue
+                  try:
+                      txt = open(path, "r", encoding="utf-8", errors="ignore").read()
+                  except OSError:
+                      continue
+                  for rx, label in forbidden_patterns:
+                      if rx.search(txt):
+                          bad.append(f"{path}: matched {label}")
+          if bad:
+              print("ERROR: Secret or PII hygiene violation detected:", file=sys.stderr)
+              for item in bad:
+                  print(" ", item, file=sys.stderr)
+              raise SystemExit(1)
+          print("[OK] Zero private key files or personal local paths detected in repository")
+          PY

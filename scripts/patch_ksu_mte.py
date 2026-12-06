@@ -14,6 +14,8 @@ ksu_execve_hook_ksud_common() from detecting /system/bin/app_process64
 -Xzygote and triggering on_post_fs_data / track_throne).
 """
 
+from __future__ import annotations
+
 import os
 import sys
 
@@ -67,13 +69,29 @@ PATCHES = [
     ),
 ]
 
+FORBIDDEN_MTE_TAG_STRIPS = (
+    "untagged_addr(",
+    "untagged_addr_remote(",
+)
 
-def main() -> int:
-    if len(sys.argv) != 2:
-        print(f"Usage: {sys.argv[0]} <drivers/kernelsu_dir>", file=sys.stderr)
-        return 1
 
-    ksu_dir = os.path.realpath(sys.argv[1])
+def find_forbidden_untagged_calls(ksu_dir: str) -> list[str]:
+    """Scan all C/H sources under ksu_dir for any remaining MTE tag-stripping calls."""
+    leftovers: list[str] = []
+    for root, _, files in os.walk(ksu_dir):
+        for fn in sorted(files):
+            if not fn.endswith((".c", ".h")):
+                continue
+            p = os.path.join(root, fn)
+            with open(p, "r", encoding="utf-8", errors="replace") as fh:
+                for lineno, line in enumerate(fh, 1):
+                    if any(tok in line for tok in FORBIDDEN_MTE_TAG_STRIPS):
+                        leftovers.append(f"{os.path.relpath(p, ksu_dir)}:{lineno}: {line.strip()}")
+    return leftovers
+
+
+def patch_ksu_tree(ksu_dir: str) -> int:
+    ksu_dir = os.path.realpath(ksu_dir)
     if not os.path.isdir(ksu_dir):
         print(f"ERROR: Directory not found: {ksu_dir}", file=sys.stderr)
         return 1
@@ -102,26 +120,29 @@ def main() -> int:
         applied += 1
         print(f"  [OK] Preserved MTE tag in {rel_path}")
 
-    # Hard-assert zero remaining untagged_addr() calls in KernelSU kernel sources
-    leftovers = []
-    for root, _, files in os.walk(ksu_dir):
-        for fn in sorted(files):
-            if not fn.endswith((".c", ".h")):
-                continue
-            p = os.path.join(root, fn)
-            with open(p, "r", encoding="utf-8", errors="replace") as fh:
-                for lineno, line in enumerate(fh, 1):
-                    if "untagged_addr(" in line:
-                        leftovers.append(f"{os.path.relpath(p, ksu_dir)}:{lineno}: {line.strip()}")
-
+    # Hard-assert zero remaining untagged_addr() or untagged_addr_remote() calls
+    leftovers = find_forbidden_untagged_calls(ksu_dir)
     if leftovers:
-        print("ERROR: Unexpected remaining untagged_addr() calls:", file=sys.stderr)
+        print(
+            "ERROR: Unexpected remaining untagged_addr()/untagged_addr_remote() calls:",
+            file=sys.stderr,
+        )
         for item in leftovers:
             print(f"  {item}", file=sys.stderr)
         return 1
 
-    print(f"=== KernelSU ARM64 MTE patch complete (applied={applied}, remaining untagged_addr=0) ===")
+    print(
+        f"=== KernelSU ARM64 MTE patch complete "
+        f"(applied={applied}, remaining untagged_addr/untagged_addr_remote=0) ==="
+    )
     return 0
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print(f"Usage: {sys.argv[0]} <drivers/kernelsu_dir>", file=sys.stderr)
+        return 1
+    return patch_ksu_tree(sys.argv[1])
 
 
 if __name__ == "__main__":

@@ -27,7 +27,7 @@ on:
         default: "32747"
         type: string
       force_build:
-        description: "Force rebuild even if baseline or matching Release already exists"
+        description: "Force rebuild even if matching Release already exists"
         required: false
         default: false
         type: boolean
@@ -50,8 +50,10 @@ jobs:
       should_build: ${{ steps.resolve.outputs.should_build }}
       reason: ${{ steps.resolve.outputs.reason }}
       frankel_stable: ${{ steps.resolve.outputs.frankel_stable }}
+      prebuilt_kernel_rev: ${{ steps.resolve.outputs.prebuilt_kernel_rev }}
       kernel_pixel_tag: ${{ steps.resolve.outputs.kernel_pixel_tag }}
       kernel_pixel_sha: ${{ steps.resolve.outputs.kernel_pixel_sha }}
+      kernel_source_mode: ${{ steps.resolve.outputs.kernel_source_mode }}
       ksu_sha: ${{ steps.resolve.outputs.ksu_sha }}
       ksu_version: ${{ steps.resolve.outputs.ksu_version }}
       scripts_sha8: ${{ steps.resolve.outputs.scripts_sha8 }}
@@ -62,7 +64,7 @@ jobs:
       - name: Checkout CI repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Resolve upstream Stable tag and deduplicate against Releases
+      - name: Resolve upstream Stable tag via platform_manifest and deduplicate against Releases
         id: resolve
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -113,7 +115,8 @@ jobs:
           chmod +x "${GITHUB_WORKSPACE}/scripts/build_ksuinit.sh"
           "${GITHUB_WORKSPACE}/scripts/build_ksuinit.sh" \
             "${WORK_DIR}/KernelSU" \
-            "${PREBUILT_DIR}/ksuinit-aarch64"
+            "${PREBUILT_DIR}/ksuinit-aarch64" \
+            "${PREBUILT_DIR}/ksuinit_meta.txt"
           rm -rf "${WORK_DIR}/KernelSU" "${HOME}/.cargo/registry" "${HOME}/.cargo/git"
 
       - name: Deep disk cleanup for Kleaf build
@@ -151,6 +154,8 @@ jobs:
             cpio \
             kmod \
             openssl \
+            binutils \
+            android-sdk-libsparse-utils \
             bc \
             bison \
             flex \
@@ -164,7 +169,7 @@ jobs:
           git config --global color.ui false
           repo --version
 
-      - name: Fetch GrapheneOS/kernel_pixel at exact pinned tag and SHA
+      - name: Fetch GrapheneOS/kernel_pixel and verify official SSH tag signature
         env:
           KERNEL_PIXEL_TAG: ${{ needs.check-update.outputs.kernel_pixel_tag }}
           KERNEL_PIXEL_SHA: ${{ needs.check-update.outputs.kernel_pixel_sha }}
@@ -175,8 +180,11 @@ jobs:
           cd "${WORK_DIR}/kernel_pixel"
           git init -q
           git remote add origin https://github.com/GrapheneOS/kernel_pixel.git
-          git fetch --depth=1 origin "refs/tags/${KERNEL_PIXEL_TAG}"
-          git checkout -q FETCH_HEAD
+          git fetch --depth=1 origin "refs/tags/${KERNEL_PIXEL_TAG}:refs/tags/${KERNEL_PIXEL_TAG}"
+          git -c gpg.format=ssh \
+              -c "gpg.ssh.allowedSignersFile=${GITHUB_WORKSPACE}/keys/grapheneos_allowed_signers" \
+              tag -v "${KERNEL_PIXEL_TAG}"
+          git checkout -q "refs/tags/${KERNEL_PIXEL_TAG}"
           ACTUAL_SHA="$(git rev-parse HEAD)"
           echo "kernel_pixel HEAD: ${ACTUAL_SHA}"
           if [[ "${ACTUAL_SHA}" != "${KERNEL_PIXEL_SHA}" ]]; then
@@ -207,9 +215,10 @@ jobs:
           echo "build/kernel HEAD: $(git -C build/kernel rev-parse HEAD)"
           df -h
 
-      - name: Integrate KernelSU in-tree and export required symbols
+      - name: Integrate KernelSU in-tree, preserve ARM64 MTE tags, and export required symbols
         env:
           KSU_VERSION: ${{ needs.check-update.outputs.ksu_version }}
+          KSU_ADDED_EXPORTS_FILE: ${{ runner.temp }}/ksu_added_exports.txt
         run: |
           set -euo pipefail
           chmod +x \
@@ -232,9 +241,16 @@ jobs:
             --nokmi_symbol_list_violations_check
           df -h
 
-      - name: Verify hardening, kernelsu.ko signature tail, and package outputs
+      - name: Verify hardening, OpenSSL CMS PKCS#7 signatures, and package Phase 2 outputs
         env:
+          FRANKEL_STABLE: ${{ needs.check-update.outputs.frankel_stable }}
+          PREBUILT_KERNEL_REV: ${{ needs.check-update.outputs.prebuilt_kernel_rev }}
+          KERNEL_PIXEL_TAG: ${{ needs.check-update.outputs.kernel_pixel_tag }}
+          KERNEL_PIXEL_SHA: ${{ needs.check-update.outputs.kernel_pixel_sha }}
+          KSU_SHA: ${{ needs.check-update.outputs.ksu_sha }}
           KSU_VERSION: ${{ needs.check-update.outputs.ksu_version }}
+          KSU_ADDED_EXPORTS_FILE: ${{ runner.temp }}/ksu_added_exports.txt
+          KSU_META_FILE: ${{ runner.temp }}/prebuilt/ksuinit_meta.txt
         run: |
           set -euo pipefail
           chmod +x "${GITHUB_WORKSPACE}/scripts/verify_and_package.sh"
@@ -244,9 +260,40 @@ jobs:
             "${KSU_VERSION}" \
             "${RUNNER_TEMP}/prebuilt/ksuinit-aarch64"
 
+      - name: Publish failure diagnostic handoff summary
+        if: failure()
+        env:
+          FRANKEL_STABLE: ${{ needs.check-update.outputs.frankel_stable }}
+          PREBUILT_KERNEL_REV: ${{ needs.check-update.outputs.prebuilt_kernel_rev }}
+          KERNEL_PIXEL_TAG: ${{ needs.check-update.outputs.kernel_pixel_tag }}
+          KERNEL_PIXEL_SHA: ${{ needs.check-update.outputs.kernel_pixel_sha }}
+          KERNEL_SOURCE_MODE: ${{ needs.check-update.outputs.kernel_source_mode }}
+          KSU_SHA: ${{ needs.check-update.outputs.ksu_sha }}
+          KSU_VERSION: ${{ needs.check-update.outputs.ksu_version }}
+          RELEASE_TAG: ${{ needs.check-update.outputs.release_tag }}
+        run: |
+          COMMON_SHA="$(git -C "${RUNNER_TEMP}/work/kernel_pixel/common" rev-parse HEAD 2>/dev/null || echo unavailable)"
+          {
+            echo "## Build Failed — Diagnostic Handoff Context"
+            echo ""
+            echo "> \`publish-release\` was blocked automatically (zero broken Release published)."
+            echo "> Copy this table and the failing step log tail to diagnose any upstream patch/anchor/symbol drift."
+            echo ""
+            echo "| Field | Value |"
+            echo "| :--- | :--- |"
+            echo "| Workflow Run | \`${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}\` |"
+            echo "| GrapheneOS \`frankel-stable\` | \`${FRANKEL_STABLE}\` |"
+            echo "| \`device_google_laguna-kernels_6.18\` | \`${PREBUILT_KERNEL_REV}\` |"
+            echo "| \`GrapheneOS/kernel_pixel\` | \`${KERNEL_PIXEL_TAG}\` (\`${KERNEL_PIXEL_SHA}\`, mode=\`${KERNEL_SOURCE_MODE}\`) |"
+            echo "| \`common\` HEAD | \`${COMMON_SHA}\` |"
+            echo "| \`tiann/KernelSU\` | \`${KSU_SHA}\` (\`KSU_VERSION=${KSU_VERSION}\`) |"
+            echo "| Target Release Tag | \`${RELEASE_TAG}\` |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
       - name: Publish build summary
         env:
           FRANKEL_STABLE: ${{ needs.check-update.outputs.frankel_stable }}
+          PREBUILT_KERNEL_REV: ${{ needs.check-update.outputs.prebuilt_kernel_rev }}
           KERNEL_PIXEL_TAG: ${{ needs.check-update.outputs.kernel_pixel_tag }}
           KERNEL_PIXEL_SHA: ${{ needs.check-update.outputs.kernel_pixel_sha }}
           KSU_SHA: ${{ needs.check-update.outputs.ksu_sha }}
@@ -258,6 +305,7 @@ jobs:
             echo ""
             echo "- Release Tag: \`${RELEASE_TAG}\`"
             echo "- GrapheneOS \`frankel-stable\`: \`${FRANKEL_STABLE}\`"
+            echo "- \`device_google_laguna-kernels_6.18\`: \`${PREBUILT_KERNEL_REV}\`"
             echo "- \`GrapheneOS/kernel_pixel\`: \`${KERNEL_PIXEL_TAG}\` (\`${KERNEL_PIXEL_SHA}\`)"
             echo "- \`tiann/KernelSU\`: \`${KSU_SHA}\` (\`KSU_VERSION=${KSU_VERSION}\`)"
             echo ""
@@ -266,13 +314,18 @@ jobs:
             cat "${RUNNER_TEMP}/artifacts/BUILD_INFO.txt"
             echo '```'
             echo ""
+            echo "### KernelSU Symbol Audit"
+            echo '```text'
+            cat "${RUNNER_TEMP}/artifacts/KSU_SYMBOL_AUDIT.txt"
+            echo '```'
+            echo ""
             echo "### SHA-256 Checksums"
             echo '```text'
             cat "${RUNNER_TEMP}/artifacts/SHA256SUMS.txt"
             echo '```'
           } >> "${GITHUB_STEP_SUMMARY}"
 
-      - name: Upload unsigned images, signed modules, ksuinit, and SHA256SUMS
+      - name: Upload verified Phase 2 build artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ needs.check-update.outputs.release_tag }}
@@ -281,13 +334,15 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    name: Publish GitHub Release
+    name: Attest & Publish GitHub Release
     needs: [check-update, build-muzel-ksu]
     if: needs.check-update.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: Download verified build artifacts
@@ -306,10 +361,16 @@ jobs:
             exit 1
           fi
 
+      - name: Generate GitHub Artifact Build Provenance Attestations
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release-assets/*
+
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           FRANKEL_STABLE: ${{ needs.check-update.outputs.frankel_stable }}
+          PREBUILT_KERNEL_REV: ${{ needs.check-update.outputs.prebuilt_kernel_rev }}
           KERNEL_PIXEL_TAG: ${{ needs.check-update.outputs.kernel_pixel_tag }}
           KERNEL_PIXEL_SHA: ${{ needs.check-update.outputs.kernel_pixel_sha }}
           KSU_SHA: ${{ needs.check-update.outputs.ksu_sha }}
@@ -325,6 +386,7 @@ jobs:
             echo "## Pixel 10 (\`frankel\` / \`muzel\`) GrapheneOS 6.18 + KernelSU LKM"
             echo ""
             echo "- **GrapheneOS \`frankel-stable\`**: \`${FRANKEL_STABLE}\`"
+            echo "- **\`device_google_laguna-kernels_6.18\`**: \`${PREBUILT_KERNEL_REV}\`"
             echo "- **\`GrapheneOS/kernel_pixel\`**: \`${KERNEL_PIXEL_TAG}\` (\`${KERNEL_PIXEL_SHA}\`)"
             echo "- **Pinned \`tiann/KernelSU\`**: \`${KSU_SHA}\` (\`KSU_VERSION=${KSU_VERSION}\`)"
             echo "- **Latest upstream \`tiann/KernelSU\` Release**: \`${KSU_LATEST_RELEASE}\` (informational)"
@@ -334,12 +396,17 @@ jobs:
             cat "${ASSETS_DIR}/BUILD_INFO.txt"
             echo '```'
             echo ""
+            echo "### KernelSU Symbol Audit (Summary)"
+            echo '```text'
+            head -n 6 "${ASSETS_DIR}/KSU_SYMBOL_AUDIT.txt"
+            echo '```'
+            echo ""
             echo "### SHA-256 Checksums"
             echo '```text'
             cat "${ASSETS_DIR}/SHA256SUMS.txt"
             echo '```'
             echo ""
-            echo "> All partition images are unsigned; all \`.ko\` modules are signed with this build's ephemeral RSA-4096 key (discarded in runner). Patch \`init_boot\` and re-sign AVB/OTA offline with your local keys."
+            echo "> Raw Kleaf \`.img\` files are intentionally omitted because GrapheneOS \`build_dist.sh\` signs only flat \`.ko\` modules. Repack official GrapheneOS OTA partitions offline using \`scripts/offline_patch_ota.sh\` (with \`avbroot\` + \`afsr\` + \`ksud\`) and your local offline keys."
           } > "${NOTES_FILE}"
 
           if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
