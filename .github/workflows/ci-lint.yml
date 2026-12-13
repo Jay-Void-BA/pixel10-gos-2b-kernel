@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-lint-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint-and-test:
     name: Shellcheck, Python unit tests, SHA-pin & secret guard
@@ -20,6 +24,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Shell syntax and shellcheck audit
         run: |
@@ -41,6 +47,7 @@ jobs:
 
       - name: Verify all GitHub Actions are pinned to 40-char Commit SHAs
         run: |
+          set -euo pipefail
           python3 - <<'PY'
           import glob, re, sys
 
@@ -48,7 +55,7 @@ jobs:
           sha_re = re.compile(r"@[0-9a-f]{40}$")
           bad = []
           count = 0
-          for wf in sorted(glob.glob(".github/workflows/*.yml")):
+          for wf in sorted(set(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml"))):
               for lineno, line in enumerate(open(wf, encoding="utf-8"), 1):
                   m = pin_re.match(line)
                   if not m:
@@ -74,6 +81,7 @@ jobs:
 
       - name: Public repository zero-secret & zero-PII hygiene guard
         run: |
+          set -euo pipefail
           python3 - <<'PY'
           import os, re, sys
 

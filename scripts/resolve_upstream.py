@@ -32,8 +32,8 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
-DEFAULT_KSU_SHA = "4fa3fc726a2f21a62c6a13601027ec32bdc2ff57"
-DEFAULT_KSU_VERSION = "32747"
+DEFAULT_KSU_SHA = "fdd2012b811825045f757d6dc502707558f140f7"
+DEFAULT_KSU_VERSION = "32767"
 
 # Pixel 10 (frankel / muzel) authoritative prebuilt kernel repo in platform_manifest
 LAGUNA_KERNEL_PROJECT = "device_google_laguna-kernels_6.18"
@@ -48,11 +48,17 @@ BUILD_AFFECTING_SCRIPTS = (
     "export_ksu_symbols.py",
     "integrate_ksu.sh",
     "patch_ksu_mte.py",
+    "sync_manifest.py",
     "verify_and_package.sh",
 )
 
 TAG_RE = re.compile(r"^[0-9]{10}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+KSU_VERSION_INPUT_RE = re.compile(r"^[0-9]+$")
+
+
+def is_valid_ksu_version(value: str) -> bool:
+    return bool(KSU_VERSION_INPUT_RE.fullmatch(value)) and int(value) >= 30000
 PREBUILT_REV_RE = re.compile(r"(?:^|\b)prebuilt_kernel_rev=([0-9a-f]{40})\b", re.M)
 KERNEL_TAG_RE = re.compile(r"(?:^|\b)kernel_pixel_tag=([0-9]{10})\b", re.M)
 KERNEL_SHA_RE = re.compile(r"(?:^|\b)kernel_pixel_sha=([0-9a-f]{40})\b", re.M)
@@ -233,11 +239,11 @@ def find_reusable_release(
         m_rev = PREBUILT_REV_RE.search(body)
         if not m_rev or m_rev.group(1) != prebuilt_kernel_rev:
             continue
-        # Ensure release matches current KernelSU SHA/version & build-script hash
+        # Ensure release matches current KernelSU SHA/version & build-script hash (fail-closed if ksu_sha missing)
         if not rel_tag.endswith(f"-ksu-{ksu_version}-{scripts_sha8}"):
             continue
         m_ksu = KSU_SHA_RE.search(body)
-        if m_ksu and m_ksu.group(1) != ksu_sha:
+        if not m_ksu or m_ksu.group(1) != ksu_sha:
             continue
         m_kt = KERNEL_TAG_RE.search(body)
         m_ks = KERNEL_SHA_RE.search(body)
@@ -269,6 +275,9 @@ def resolve_kernel_via_manifest(
 
     for prior_tag in list_prior_manifest_tags(frankel_stable, limit=10):
         prior_rev = fetch_manifest_laguna_rev(prior_tag, allow_404=True)
+        if prior_rev is None:
+            # Missing/404 manifest is not evidence of a kernel boundary; keep walking back
+            continue
         if prior_rev != prebuilt_kernel_rev:
             # Walked past the kernel boundary; older releases use a different kernel
             break
@@ -310,15 +319,25 @@ def compute_scripts_sha8(scripts_dir: str) -> str:
     return h.hexdigest()[:8]
 
 
-def release_exists(repo: str, tag: str) -> bool:
+def release_exists(repo: str, tag: str, expected_ksu_sha: str | None = None) -> bool:
     if not repo:
         return False
-    status, _ = http_get(
+    status, raw = http_get(
         f"https://api.github.com/repos/{repo}/releases/tags/{tag}",
         headers=gh_headers(),
         allow_404=True,
     )
-    return status == 200
+    if status != 200:
+        return False
+    if expected_ksu_sha:
+        try:
+            body = str(json.loads(raw).get("body", "") or "")
+        except Exception:
+            return False
+        m_ksu = KSU_SHA_RE.search(body)
+        if not m_ksu or m_ksu.group(1) != expected_ksu_sha:
+            return False
+    return True
 
 
 def main() -> int:
@@ -332,7 +351,7 @@ def main() -> int:
 
     if not SHA_RE.match(ksu_sha):
         raise SystemExit(f"ERROR: Invalid ksu_sha: {ksu_sha!r}")
-    if not ksu_version.isdigit() or int(ksu_version) < 30000:
+    if not is_valid_ksu_version(ksu_version):
         raise SystemExit(f"ERROR: Invalid ksu_version: {ksu_version!r}")
 
     scripts_sha8 = compute_scripts_sha8(scripts_dir)
@@ -357,9 +376,9 @@ def main() -> int:
         if force_build:
             should_build = True
             reason = "force_build=true requested"
-        elif release_exists(repo, release_tag):
+        elif release_exists(repo, release_tag, ksu_sha):
             should_build = False
-            reason = f"GitHub Release {release_tag} already exists"
+            reason = f"GitHub Release {release_tag} already exists (ksu_sha verified)"
         else:
             should_build = True
             reason = f"manual target {release_tag}"
@@ -379,9 +398,9 @@ def main() -> int:
             if force_build:
                 should_build = True
                 reason = "force_build=true requested"
-            elif release_exists(repo, release_tag):
+            elif release_exists(repo, release_tag, ksu_sha):
                 should_build = False
-                reason = f"GitHub Release {release_tag} already exists"
+                reason = f"GitHub Release {release_tag} already exists (ksu_sha verified)"
             else:
                 should_build = True
                 reason = f"new target {release_tag} (frankel-stable={frankel_stable})"
@@ -408,7 +427,7 @@ def main() -> int:
                 if force_build:
                     should_build = True
                     reason = f"force_build=true requested ({kernel_source_mode})"
-                elif release_exists(repo, release_tag):
+                elif release_exists(repo, release_tag, ksu_sha):
                     should_build = False
                     reason = (
                         f"userland-only GrapheneOS stable update ({frankel_stable}); "

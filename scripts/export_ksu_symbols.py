@@ -70,6 +70,7 @@ REQUIRED_SYMBOLS = sorted({
     "alloc_uid",
     "alt_cb_patch_nops",
     "anon_inode_create_getfile",
+    "anon_inode_getfd",
     "anon_inode_getfile",
     "arm64_use_ng_mappings",
     "avc_has_perm",
@@ -123,6 +124,7 @@ REQUIRED_SYMBOLS = sorted({
     "free_uid",
     "fsnotify_add_mark",
     "fsnotify_alloc_group",
+    "fsnotify_destroy_group",
     "fsnotify_destroy_mark",
     "fsnotify_init_mark",
     "fsnotify_put_group",
@@ -176,6 +178,7 @@ REQUIRED_SYMBOLS = sorted({
     "module_put",
     "mutex_lock",
     "mutex_lock_interruptible",
+    "mutex_trylock",
     "mutex_unlock",
     "noop_llseek",
     "ns_get_path",
@@ -271,6 +274,7 @@ PREFERRED_FILES = {
     "ns_get_path": "fs/nsfs.c",
     "set_fs_pwd": "fs/fs_struct.c",
     "ext4_unregister_sysfs": "fs/ext4/sysfs.c",
+    "fsnotify_destroy_group": "fs/notify/group.c",
     "anon_inode_create_getfile": "fs/anon_inodes.c",
     "alloc_uid": "kernel/user.c",
     "free_uid": "kernel/user.c",
@@ -349,25 +353,40 @@ EXPORT_RE = re.compile(
 
 
 def strip_if_zero_blocks(text: str) -> str:
-    """Strip `#if 0 ... #endif` blocks so disabled exports are not falsely counted."""
+    """Strip `#if 0 ... #endif` and dead `#if 1 ... #else ... #endif` blocks."""
     out: list[str] = []
-    depth = 0
-    skip_depth = 0
+    # Stack frames: ("zero", active_skip) | ("one", active_skip) | ("other", False)
+    stack: list[tuple[str, bool]] = []
     for line in text.splitlines(keepends=True):
         s = line.strip()
         if re.match(r"^#\s*if(?:def|ndef)?\b", s):
-            depth += 1
-            if skip_depth == 0 and re.match(r"^#\s*if\s+0\b", s):
-                skip_depth = depth
-        elif re.match(r"^#\s*endif\b", s):
-            if skip_depth == depth:
-                skip_depth = 0
-            depth = max(0, depth - 1)
+            if re.match(r"^#\s*if\s+0\b", s):
+                stack.append(("zero", True))
+            elif re.match(r"^#\s*if\s+1\b", s):
+                stack.append(("one", False))
+            else:
+                stack.append(("other", False))
+            if not any(sk for _, sk in stack):
+                out.append(line)
             continue
-        elif re.match(r"^#\s*(?:else|elif)\b", s) and skip_depth == depth:
-            skip_depth = 0
+        if re.match(r"^#\s*else\b", s) and stack:
+            kind, _ = stack[-1]
+            if kind == "zero":
+                stack[-1] = ("zero", False)
+            elif kind == "one":
+                stack[-1] = ("one", True)
             continue
-        if skip_depth == 0:
+        if re.match(r"^#\s*elif\b", s) and stack:
+            kind, _ = stack[-1]
+            if kind == "zero":
+                stack[-1] = ("other", False)
+            elif kind == "one":
+                stack[-1] = ("one", True)
+            continue
+        if re.match(r"^#\s*endif\b", s) and stack:
+            stack.pop()
+            continue
+        if not any(sk for _, sk in stack):
             out.append(line)
     return "".join(out)
 
@@ -452,6 +471,7 @@ def collect_existing_exports(common_dir: Path) -> set[str]:
         if not base.is_dir():
             continue
         for root, dirs, files in os.walk(base):
+            dirs.sort()
             rel_root = os.path.relpath(root, common_dir)
             if "kernelsu" in rel_root or "kunit" in rel_root or "selftest" in rel_root:
                 dirs[:] = []
@@ -475,7 +495,8 @@ def collect_existing_exports(common_dir: Path) -> set[str]:
 def insert_export_in_c_file(filepath: Path, sym: str) -> bool:
     """Find top-level (col 0) non-static definition of `sym` and insert EXPORT_SYMBOL_GPL."""
     txt = filepath.read_text(encoding="utf-8", errors="ignore")
-    if re.search(rf"\bEXPORT_SYMBOL(?:_GPL|_NS|_NS_GPL|_NOKASAN)?\s*\(\s*{re.escape(sym)}\b", txt):
+    active_txt = strip_if_zero_blocks(txt)
+    if re.search(rf"\bEXPORT_SYMBOL(?:_GPL|_NS|_NS_GPL|_NOKASAN)?\s*\(\s*{re.escape(sym)}\b", active_txt):
         return True
 
     lines = txt.splitlines(keepends=True)
@@ -578,6 +599,7 @@ def main() -> None:
         if not base.is_dir():
             continue
         for root, dirs, files in os.walk(base):
+            dirs.sort()
             rel_root = os.path.relpath(root, common_dir)
             if "kernelsu" in rel_root or "kunit" in rel_root or "selftest" in rel_root:
                 dirs[:] = []

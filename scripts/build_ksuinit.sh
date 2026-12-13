@@ -159,21 +159,27 @@ if ! file "${OUT_BIN}" | grep -q 'ARM aarch64.*statically linked'; then
   exit 1
 fi
 
-# Verify via readelf -l: zero INTERP segment & every PT_LOAD segment alignment >= 0x4000 (4K & 16K page safe)
+# Verify via readelf -l: zero INTERP segment, every PT_LOAD alignment >= 0x4000,
+# and ELF congruence (p_vaddr - p_offset) % p_align == 0 (4K & 16K page safe)
 python3 - "${OUT_BIN}" <<'PY'
 import subprocess, sys
 
 out = subprocess.check_output(["readelf", "-lW", sys.argv[1]], text=True)
 has_interp = False
 load_aligns = []
+bad_congruence = []
 for line in out.splitlines():
     s = line.strip()
     if s.startswith("INTERP "):
         has_interp = True
     elif s.startswith("LOAD "):
         toks = s.split()
+        p_offset = int(toks[1], 0)
+        p_vaddr = int(toks[2], 0)
         align = int(toks[-1], 0)
         load_aligns.append(align)
+        if align > 0 and (p_vaddr - p_offset) % align != 0:
+            bad_congruence.append((hex(p_offset), hex(p_vaddr), hex(align)))
 
 if has_interp:
     raise SystemExit("ERROR: ksuinit-aarch64 unexpectedly contains an INTERP segment!")
@@ -182,7 +188,9 @@ if not load_aligns:
 bad = [hex(a) for a in load_aligns if a < 0x4000]
 if bad:
     raise SystemExit(f"ERROR: ksuinit-aarch64 PT_LOAD alignment < 0x4000: {bad}")
-print(f"  [OK] readelf -lW verified: INTERP=none, PT_LOAD alignments={[hex(a) for a in load_aligns]}")
+if bad_congruence:
+    raise SystemExit(f"ERROR: ksuinit-aarch64 PT_LOAD offset/vaddr not congruent mod align: {bad_congruence}")
+print(f"  [OK] readelf -lW verified: INTERP=none, PT_LOAD alignments={[hex(a) for a in load_aligns]} (congruent)")
 PY
 
 if [[ -n "${META_OUT}" ]]; then

@@ -9,11 +9,13 @@ All kernel/module compilation runs 100% in GitHub Actions (Phase 1). Local Phase
 ## 1. Hard-Brick Redlines (Irreversible — Never Violate)
 
 1. **NEVER disable `OEM unlocking` while rooted and relocked**:
-   - Keep `Developer options → OEM unlocking` **ON** permanently on a rooted `yellow`-state device, per `avbroot`'s anti-brick rule.
+   - Keep `Developer options → OEM unlocking` **ON** permanently on a rooted `yellow`-state device, per `avbroot`'s anti-brick rule (verify visually in Developer Options — GrapheneOS blocks `adb shell getprop sys.oem_unlock_allowed`).
    - Maintain at least 2 offline encrypted backups of your `avb.key`, `avb_pkmd.bin`, `ota.key`, and `ota.crt` (with passphrases stored separately).
+   - **Critical limitation (`avbroot#598`)**: `OEM unlocking` protects against software/AVB/key-loss lockouts, **NOT** hardware bootloader anti-rollback (ARB) bricks!
 2. **Bootloader Hardware ARB (`avbroot#598`) — Never Downgrade & Align Both Slots**:
-   - Official `frankel` OTAs contain 22 Google-signed SoC/firmware partitions (`abl`, `bl31`, `dbl`, `dram_init_0..9`, `gsa_*`, `tzsw`, `modem`, etc.).
-   - **Never downgrade** to an older OTA/bootloader.
+   - Official `frankel` OTAs contain **36 partitions** = **23 Google hardware-signed SoC/firmware partitions** (`abl`, `bl31`, `cap`, `cpm`, `dbc`, `dbl`, `dram_init_0..9`, `dram_phy`, `gc`, `gdmc`, `gsa_bl1`, `gsa_fw`, `modem`, `tzsw`) + **1 single-root `vbmeta`** + **12 AVB-chained partitions**.
+   - **Never downgrade** to an older OTA/bootloader: per `avbroot#598`, *"once you upgrade ... and successfully boot into the OS once, any downgrade will result in a hard brick. Bricks caused by anti-rollback are not recoverable, regardless of what `OEM Unlocking` is set to."*
+   - Pass `--min-ver <installed_ver>` and `--current-bootloader <installed_bl>` to `scripts/offline_patch_ota.sh` so the script automatically blocks downgrades and flags bootloader version bumps.
    - Whenever an update bumps `version-bootloader` (`deepspace-17.x`):
      1. Sideload the signed OTA once via Recovery, boot to desktop, unlock, and wait 3–5 minutes for Virtual A/B merge.
      2. Verify `snapshot-update-status:none` and `unlocked:no` in Bootloader (`fastboot getvar all`).
@@ -21,14 +23,16 @@ All kernel/module compilation runs 100% in GitHub Actions (Phase 1). Local Phase
 3. **Never `fastboot flash` low-level firmware or partial kernel/DLKM partitions**:
    - Always flash full `avbroot`-signed OTAs via Recovery `adb sideload`.
    - Never flash raw Kleaf `.img` outputs — GrapheneOS `build_dist.sh` signs only flat `out/muzel/dist/*.ko` modules, leaving out-of-tree modules inside raw Kleaf `.img` unsigned.
-4. **Never hand-edit `vbmeta` `rollback_index` or `flags`**:
-   - `scripts/offline_patch_ota.sh` dynamically asserts that both Daily Root and Emergency Rescue OTAs preserve the exact official `vbmeta` and partition `rollback_index`, `flags == 0`, `Sha256Rsa4096`, and full descriptor set.
+4. **Never hand-edit `vbmeta` `rollback_index`, `rollback_index_location`, or `flags`**:
+   - `scripts/offline_patch_ota.sh` + `scripts/verify_phase2_parity.py` fail closed on any missing AVB field, assert `flags == 0` across **all** header & descriptor entries, assert `rollback_index_location == 0`, assert exact `vbmeta` `rollback_index` / `Sha256Rsa4096` / descriptor set, and verify the full **36-partition `payload.bin` manifest** (proving all 23 Google firmware partitions + 4 untouched AVB partitions remain 100% bit-for-bit identical, `max_timestamp`/`security_patch_level` unchanged, and `super` dynamic group + VAB COW headroom verified).
 
 ---
 
 ## 2. Soft-Brick & Security Redlines
 
-- **Kernel-enforced `adb_root=0`**: `scripts/offline_patch_ota.sh` passes `--force-feature adb_root=0` to `ksud boot-patch`, locking `adb_root` OFF inside `/ksu_config` at module load time (preventing both accidental ADB-root privilege escalation and Pixel 10 `MTE_FORCE_ON` 8-byte stack alignment faults in upstream `adb_root.c`).
+- **Kernel-enforced `adb_root=0`**: `scripts/offline_patch_ota.sh` passes `--force-feature adb_root=0` to `ksud boot-patch` and asserts exact bytes `/ksu_config == b"force_feature=adb_root:0"`, locking `adb_root` OFF at module load time (preventing both accidental ADB-root privilege escalation and Pixel 10 `MTE_FORCE_ON` 8-byte stack alignment faults in upstream `adb_root.c`).
+- **KernelSU v3.3.2+ Volume-Up fastbootd caveat**: Upstream `v3.3.2` (`de71f67f`) added a Volume-Up 3x early-boot fastbootd rescue hook (without a 5s timer; held-key auto-repeat `val==2` counts). It cannot unlock or bypass AVB on a locked Pixel 10, but avoid pressing/holding Volume Up during boot animation (if triggered accidentally, simply choose `Reboot system now` in `fastbootd`).
+- **UAPI upgrade order (v6 `32747` → v7 `32767`)**: Always sideload the new KernelSU kernel OTA and boot first, **then** run `adb install -r` for the matching Manager APK. Never pre-install a newer-UAPI Manager APK on an older-UAPI kernel.
 - **Never tap `Direct install` or `Uninstall` inside KernelSU Manager**: Modifying `init_boot` on-device breaks AVB verification on a locked device.
 - **Keep `adb shell` (uid 2000) unprivileged**: Perform routine post-upgrade verification using rootless `adb shell getprop`, `adb shell uname -r`, and `fastboot getvar`.
 - **Single-variable upgrades**: Do not combine a major GrapheneOS/QPR upgrade with a KernelSU version bump in the same flash.
@@ -41,21 +45,25 @@ All kernel/module compilation runs 100% in GitHub Actions (Phase 1). Local Phase
 
 ---
 
-## 3. Official OTA & CI Artifact Verification
+## 3. Official OTA, Parity & CI Artifact Verification
 
-1. **Official GrapheneOS `frankel-ota_update-<VER>.zip`**:
-   - Note: GrapheneOS signs only `*-install-*.zip` factory images with SSH `.sig`; full `*-ota_update-*.zip` archives are verified offline via `avbroot ota verify --fail-if-missing` against GrapheneOS's official Pixel 10 (`frankel`) AVB public key (published SHA-256 fingerprint: `3f7415ea26f5df5b14ea6d153256071a7a1af9ce7b0970b7311cc463c7ea02c7`) and OTA certificate.
-2. **CI Release provenance**:
-   - Pass `--verify-attestation` to `scripts/offline_patch_ota.sh` (or loop `gh attestation verify <file> --repo <owner/repo> --signer-workflow "<owner/repo>/.github/workflows/build-muzel-ksu.yml" --deny-self-hosted-runners` one file at a time).
+1. **Official GrapheneOS `frankel-ota_update-<VER>.zip` (Fail-Closed by default)**:
+   - GrapheneOS signs only `*-install-*.zip` factory images with SSH `.sig` (and verifies `kernel_pixel` git tags via ECDSA P-521 + legacy Ed25519 in `keys/grapheneos_allowed_signers`, checked by `scripts/check_allowed_signers.py`).
+   - Full `*-ota_update-*.zip` archives are verified offline by `scripts/offline_patch_ota.sh` (fail-closed by default) via `avbroot ota verify --fail-if-missing` against GrapheneOS's official Pixel 10 (`frankel`) OTA certificate and AVB public key (pinned SHA-256 fingerprint: `3f7415ea26f5df5b14ea6d153256071a7a1af9ce7b0970b7311cc463c7ea02c7`).
+2. **Kernel / DTB / DTBO / Vendor-Module Parity (`scripts/verify_phase2_parity.py`)**:
+   - Enforces 4 hard gates before signing: (1) Linux kernel release base match (`-dirty` stripped) & `BUILD_INFO.txt` `kernel_release` consistency, (2) bit-for-bit `official_image_lz4_sha256` match against official `boot/kernel.img` (catches vendor-module-only kernel updates), (3) bit-for-bit `dtbo.img` match, and (4) bit-for-bit `vendor_kernel_boot/dtb.img` match.
+3. **CI Release provenance (All 11 Release assets)**:
+   - Pass `--verify-attestation` to `scripts/offline_patch_ota.sh` (verifies all 11 files in the Release one by one via `gh attestation verify --repo <owner/repo> --signer-workflow "<owner/repo>/.github/workflows/build-muzel-ksu.yml" --deny-self-hosted-runners`).
 
 ---
 
 ## 4. Three-Tier Emergency Escape Hatch
 
 1. **Tier 1 — KernelSU Safe Mode (Zero data loss)**:
-   - Wait until the yellow boot warning finishes and the **Google/GrapheneOS boot animation appears** (Linux kernel active), then **press and release Volume Down ≥ 3 times** (do *not* hold during bootloader, which enters Fastboot).
+   - Wait until the yellow boot warning finishes and the **Google/GrapheneOS boot animation appears** (Linux kernel active, before `post-fs-data`), then **press and release Volume Down ≥ 3 times** (do *not* hold during bootloader, which enters Fastboot).
    - `ksud` disables all modules and skips Metamodule mounting so you can boot cleanly and remove the bad module.
 2. **Tier 2 — Same-Key Pure Stock-Kernel Rescue OTA via Recovery (Zero data loss)**:
    - Hold Power + Volume Down → Bootloader → `Recovery mode` → `Apply update from ADB` → `adb sideload frankel-ota_update-<VER>-2b-rescue.zip` (version MUST be `>=` installed version; never downgrade).
-3. **Tier 3 — OEM Unlocking Last Resort (Wipes data, prevents hard brick)**:
-   - Because `OEM unlocking` remains enabled, `fastboot flashing unlock` always allows full recovery with official GrapheneOS factory images.
+3. **Tier 3 — OEM Unlocking Last Resort (Wipes data; does NOT recover Hardware ARB bricks)**:
+   - Because `OEM unlocking` remains enabled, `fastboot flashing unlock` recovers software/AVB/key-loss/Recovery lockouts with official GrapheneOS factory images (wiping user data).
+   - **Does NOT recover Hardware Bootloader ARB bricks (`avbroot#598`)** — never downgrade and always double-sideload when `version-bootloader` bumps!

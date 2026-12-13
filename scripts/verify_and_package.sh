@@ -140,9 +140,9 @@ cnt = raw.count(cert_der)
 if cnt != 1:
     raise SystemExit(f"ERROR: Expected signing_key.x509 DER once inside Image.lz4, found {cnt}!")
 
-m = re.search(rb"Linux version 6\.18[^\x00\n]{10,250}", raw)
+m = re.search(rb"Linux version 6\.\d+[^\x00\n]{10,250}", raw)
 if not m:
-    raise SystemExit("ERROR: Failed to locate Linux 6.18 banner in Image.lz4")
+    raise SystemExit("ERROR: Failed to locate Linux 6.x banner in Image.lz4")
 print(m.group(0).decode("utf-8", "replace"))
 PY
 )"
@@ -156,7 +156,7 @@ if [[ "${KERNEL_RELEASE}" != *"-muzel-4k" ]]; then
 fi
 
 echo "=== 4. Full OpenSSL CMS PKCS#7 verification + single RANDSTRUCT vermagic across ALL flat .ko ==="
-VERMAGIC="$(python3 - "${DIST_DIR}" "${CERT_PEM}" "${KERNEL_RELEASE}" "${WORK_TMP}" <<'PY'
+VERMAGIC="$(python3 - "${DIST_DIR}" "${CERT_PEM}" "${KERNEL_RELEASE}" "${WORK_TMP}" "${EXPECTED_KSU_VERSION}" <<'PY'
 import concurrent.futures
 import glob
 import os
@@ -165,18 +165,23 @@ import struct
 import subprocess
 import sys
 
-dist_dir, cert_pem, expected_release, work_tmp = sys.argv[1:5]
+dist_dir, cert_pem, expected_release, work_tmp, expected_ksu_ver = sys.argv[1:6]
 sig_marker = b"~Module signature appended~\n"
 kos = sorted(glob.glob(os.path.join(dist_dir, "*.ko")))
 if len(kos) < 100:
     raise SystemExit(f"ERROR: Unexpectedly low .ko count in dist: {len(kos)}")
 
-# Verify kernelsu.ko modinfo strictly first
+# Verify kernelsu.ko modinfo & compiled KSU_VERSION banner strictly first
 ksu_ko = os.path.join(dist_dir, "kernelsu.ko")
 ksu_data = open(ksu_ko, "rb").read()
 ksu_markers = ksu_data.count(sig_marker)
 if ksu_markers != 1:
     raise SystemExit(f"ERROR: kernelsu.ko expected exactly 1 signature marker, found {ksu_markers}!")
+expected_banner = f"welcome to KernelSU version {expected_ksu_ver},".encode("ascii")
+if expected_banner not in ksu_data:
+    raise SystemExit(
+        f"ERROR: kernelsu.ko does NOT contain expected compiled version banner {expected_banner!r}!"
+    )
 
 modinfo = subprocess.check_output(["modinfo", ksu_ko], text=True)
 sig_id = sig_hashalgo = None
@@ -421,8 +426,8 @@ for meta in \
 done
 tar -C "${MOD_STAGE}" -cf - modules meta | zstd -T0 -9 -o "${OUT_DIR}/signed-modules.tar.zst"
 
-# Hard-assert ZERO private key material in output directory
-if find "${OUT_DIR}" \( -name '*.pem' -o -name '*.key' -o -name '*.pk8' \) | grep -q .; then
+# Hard-assert ZERO private key material in output directory (avoid find|grep -q SIGPIPE)
+if [[ -n "$(find "${OUT_DIR}" \( -name '*.pem' -o -name '*.key' -o -name '*.pk8' \) -print -quit)" ]]; then
   echo "ERROR: Private key file leaked into ${OUT_DIR}!" >&2
   exit 1
 fi
@@ -443,6 +448,16 @@ if [[ "${OFFICIAL_IMG_SHA}" != "unknown" && ! "${OFFICIAL_IMG_SHA}" =~ ^[0-9a-f]
   exit 1
 fi
 
+# Evaluate all command substitutions outside heredoc so `set -e` catches failures
+SIGNING_CERT_SHA256="$(sha256sum "${OUT_DIR}/signing_key.x509" | awk '{print $1}')"
+FLAT_KO_COUNT="$(find "${DIST_DIR}" -maxdepth 1 -name '*.ko' | wc -l | tr -d ' ')"
+IMAGE_LZ4_BYTES="$(wc -c < "${OUT_DIR}/Image.lz4" | tr -d ' ')"
+DTBO_BYTES="$(wc -c < "${OUT_DIR}/dtbo.img" | tr -d ' ')"
+DTB_BYTES="$(wc -c < "${OUT_DIR}/dtb.img" | tr -d ' ')"
+KERNELSU_KO_BYTES="$(wc -c < "${OUT_DIR}/kernelsu.ko" | tr -d ' ')"
+KSUINIT_BYTES="$(wc -c < "${OUT_DIR}/ksuinit-aarch64" | tr -d ' ')"
+SIGNED_MODULES_BYTES="$(wc -c < "${OUT_DIR}/signed-modules.tar.zst" | tr -d ' ')"
+
 cat > "${OUT_DIR}/BUILD_INFO.txt" <<EOF
 frankel_stable=${FRANKEL_STABLE:-unknown}
 prebuilt_kernel_rev=${PREBUILT_KERNEL_REV:-unknown}
@@ -458,14 +473,14 @@ ndk_version=${NDK_VERSION_META}
 kernel_release=${KERNEL_RELEASE}
 vermagic=${VERMAGIC}
 kernel_banner=${KERNEL_BANNER}
-signing_cert_sha256=$(sha256sum "${OUT_DIR}/signing_key.x509" | awk '{print $1}')
-flat_ko_count=$(find "${DIST_DIR}" -maxdepth 1 -name '*.ko' | wc -l | tr -d ' ')
-image_lz4_bytes=$(stat -c%s "${OUT_DIR}/Image.lz4")
-dtbo_bytes=$(stat -c%s "${OUT_DIR}/dtbo.img")
-dtb_bytes=$(stat -c%s "${OUT_DIR}/dtb.img")
-kernelsu_ko_bytes=$(stat -c%s "${OUT_DIR}/kernelsu.ko")
-ksuinit_bytes=$(stat -c%s "${OUT_DIR}/ksuinit-aarch64")
-signed_modules_bytes=$(stat -c%s "${OUT_DIR}/signed-modules.tar.zst")
+signing_cert_sha256=${SIGNING_CERT_SHA256}
+flat_ko_count=${FLAT_KO_COUNT}
+image_lz4_bytes=${IMAGE_LZ4_BYTES}
+dtbo_bytes=${DTBO_BYTES}
+dtb_bytes=${DTB_BYTES}
+kernelsu_ko_bytes=${KERNELSU_KO_BYTES}
+ksuinit_bytes=${KSUINIT_BYTES}
+signed_modules_bytes=${SIGNED_MODULES_BYTES}
 EOF
 
 echo "=== 8. Generate SHA256SUMS.txt ==="

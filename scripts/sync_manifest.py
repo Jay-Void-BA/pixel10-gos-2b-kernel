@@ -150,7 +150,7 @@ def partition_manifest(
     return sanitized_xml, direct_projects
 
 
-def ensure_within_workspace(workspace: Path, target: Path | str) -> Path:
+def ensure_within_workspace(workspace: Path, target: Path | str, *, allow_root: bool = False) -> Path:
     ws_resolved = workspace.resolve()
     t = Path(target)
     if t.is_absolute():
@@ -159,14 +159,24 @@ def ensure_within_workspace(workspace: Path, target: Path | str) -> Path:
         normalized = Path(os.path.normpath(str(ws_resolved / t)))
     if os.path.commonpath([str(ws_resolved), str(normalized)]) != str(ws_resolved):
         raise RuntimeError(f"Path escapes workspace: {target} (workspace={ws_resolved})")
+    if not allow_root and normalized == ws_resolved:
+        raise RuntimeError(f"Path resolves to workspace root (forbidden): {target}")
     return normalized
+
+
+def ensure_src_within_project(proj_root: Path, src_rel: str) -> Path:
+    proj_resolved = proj_root.resolve()
+    src_abs = (proj_resolved / src_rel).resolve()
+    if os.path.commonpath([str(proj_resolved), str(src_abs)]) != str(proj_resolved):
+        raise RuntimeError(f"Source path escapes project root: {src_rel} (proj_root={proj_resolved})")
+    return src_abs
 
 
 def apply_link_and_copy_files(workspace: Path, proj_path: str, linkfiles: list[dict], copyfiles: list[dict]) -> None:
     ws_resolved = workspace.resolve()
-    proj_root = (ws_resolved / proj_path).resolve()
+    proj_root = ensure_within_workspace(ws_resolved, proj_path).resolve()
     for lf in linkfiles:
-        src_abs = (proj_root / lf["src"]).resolve()
+        src_abs = ensure_src_within_project(proj_root, lf["src"])
         if not src_abs.exists():
             raise RuntimeError(f"Missing linkfile source after checkout: {src_abs}")
         dest_safe = ensure_within_workspace(ws_resolved, lf["dest"])
@@ -183,12 +193,17 @@ def apply_link_and_copy_files(workspace: Path, proj_path: str, linkfiles: list[d
         print(f"  [LINKFILE] {lf['dest']} -> {rel_target}")
 
     for cf in copyfiles:
-        src_abs = (proj_root / cf["src"]).resolve()
+        src_abs = ensure_src_within_project(proj_root, cf["src"])
         if not src_abs.is_file():
             raise RuntimeError(f"Missing copyfile source after checkout: {src_abs}")
         dest_safe = ensure_within_workspace(ws_resolved, cf["dest"])
         dest_safe.parent.mkdir(parents=True, exist_ok=True)
         ensure_within_workspace(ws_resolved, dest_safe.parent.resolve() / dest_safe.name)
+        # Never follow a pre-existing leaf symlink when copying (prevents outside-workspace overwrite)
+        if dest_safe.is_symlink():
+            dest_safe.unlink()
+        elif dest_safe.is_dir():
+            shutil.rmtree(dest_safe)
         shutil.copy2(src_abs, dest_safe)
         print(f"  [COPYFILE] {cf['src']} -> {cf['dest']}")
 

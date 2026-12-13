@@ -119,6 +119,67 @@ class TestResolveUpstream(unittest.TestCase):
             h3 = resolve_upstream.compute_scripts_sha8(tmp)
             self.assertNotEqual(h1, h3)
 
+            # sync_manifest.py MUST be included in BUILD_AFFECTING_SCRIPTS
+            self.assertIn("sync_manifest.py", resolve_upstream.BUILD_AFFECTING_SCRIPTS)
+            Path(tmp, "sync_manifest.py").write_text("# changed sync\n", encoding="utf-8")
+            h4 = resolve_upstream.compute_scripts_sha8(tmp)
+            self.assertNotEqual(h3, h4)
+
+    def test_prior_manifest_404_continues_instead_of_breaking(self):
+        rev_b = "f0e65494c1e10000000000000000000000000001"
+        kp_sha_b = "038b57dbc62f58d2a7fb2e112694fe88727ed6cd"
+
+        def fake_deref(repo, tag, allow_404=False):
+            return kp_sha_b if tag == "2026120600" else None
+
+        def fake_manifest_rev(tag, allow_404=False):
+            # First prior tag returns 404 (None); second matches rev_b
+            return {"2026120700": None, "2026120600": rev_b}.get(tag)
+
+        with (
+            mock.patch.object(resolve_upstream, "deref_tag_sha", side_effect=fake_deref),
+            mock.patch.object(resolve_upstream, "list_prior_manifest_tags", return_value=["2026120700", "2026120600"]),
+            mock.patch.object(resolve_upstream, "fetch_manifest_laguna_rev", side_effect=fake_manifest_rev),
+        ):
+            ktag, ksha, mode = resolve_upstream.resolve_kernel_via_manifest("2026120800", rev_b)
+            self.assertEqual(ktag, "2026120600")
+            self.assertEqual(ksha, kp_sha_b)
+            self.assertEqual(mode, "manifest-matched")
+
+    def test_release_dedup_requires_matching_ksu_sha_in_body(self):
+        old_ksu = "4fa3fc726a2f21a62c6a13601027ec32bdc2ff57"
+        new_ksu = "fdd2012b811825045f757d6dc502707558f140f7"
+        rev = "a" * 40
+        kp_sha = "b" * 40
+        tag = "muzel-2026120600-ksu-32767-12345678"
+
+        # 1. release_exists must verify ksu_sha in release body (reject mismatch & missing)
+        body_old = f"ksu_sha={old_ksu}\n"
+        body_new = f"ksu_sha={new_ksu}\n"
+        body_missing = "frankel_stable=2026120600\n"
+        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, f'{{"body": "{body_old.strip()}"}}')):
+            self.assertFalse(resolve_upstream.release_exists("o/r", tag, new_ksu))
+        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, f'{{"body": "{body_missing.strip()}"}}')):
+            self.assertFalse(resolve_upstream.release_exists("o/r", tag, new_ksu))
+        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, f'{{"body": "{body_new.strip()}"}}')):
+            self.assertTrue(resolve_upstream.release_exists("o/r", tag, new_ksu))
+
+        # 2. find_reusable_release must fail closed if body lacks ksu_sha=
+        rel_missing_ksu = (
+            f'[{{"draft": false, "tag_name": "{tag}", '
+            f'"body": "prebuilt_kernel_rev={rev}\\nkernel_pixel_tag=2026120600\\nkernel_pixel_sha={kp_sha}\\n"}}]'
+        )
+        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, rel_missing_ksu)):
+            self.assertIsNone(
+                resolve_upstream.find_reusable_release("o/r", rev, new_ksu, "32767", "12345678")
+            )
+
+    def test_ksu_version_validation_rejects_unicode_digits(self):
+        self.assertTrue(resolve_upstream.is_valid_ksu_version("32767"))
+        self.assertFalse(resolve_upstream.is_valid_ksu_version("32767²"))
+        self.assertFalse(resolve_upstream.is_valid_ksu_version("٣٢٧٦٧"))
+        self.assertFalse(resolve_upstream.is_valid_ksu_version("29999"))
+
 
 class TestPatchKsuMte(unittest.TestCase):
     def test_catches_both_untagged_addr_and_untagged_addr_remote(self):
@@ -140,11 +201,49 @@ class TestExportKsuSymbols(unittest.TestCase):
         self.assertEqual(export_ksu_symbols.PREFERRED_FILES["current_is_single_threaded"], "lib/is_single_threaded.c")
         self.assertEqual(export_ksu_symbols.PREFERRED_FILES["set_cred_ucounts"], "kernel/cred.c")
 
+    def test_v332_required_symbols_and_fsnotify_export_insertion(self):
+        self.assertEqual(resolve_upstream.DEFAULT_KSU_SHA, "fdd2012b811825045f757d6dc502707558f140f7")
+        self.assertEqual(resolve_upstream.DEFAULT_KSU_VERSION, "32767")
+        for sym in ("fsnotify_destroy_group", "anon_inode_getfd", "mutex_trylock"):
+            self.assertIn(sym, export_ksu_symbols.REQUIRED_SYMBOLS)
+        self.assertEqual(export_ksu_symbols.PREFERRED_FILES["fsnotify_destroy_group"], "fs/notify/group.c")
+
+        sample_group_c = (
+            "void fsnotify_destroy_group(struct fsnotify_group *group)\n"
+            "{\n"
+            "\tfsnotify_group_stop_queueing(group);\n"
+            "\tfsnotify_put_group(group);\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp, "group.c")
+            fp.write_text(sample_group_c, encoding="utf-8")
+            self.assertTrue(export_ksu_symbols.insert_export_in_c_file(fp, "fsnotify_destroy_group"))
+            out = fp.read_text(encoding="utf-8")
+            self.assertIn("EXPORT_SYMBOL_GPL(fsnotify_destroy_group);", out)
+
     def test_strip_if_zero_blocks(self):
         src = "#if 0\nEXPORT_SYMBOL(fake_sym);\n#endif\nEXPORT_SYMBOL(real_sym);\n"
         stripped = export_ksu_symbols.strip_if_zero_blocks(src)
         self.assertNotIn("fake_sym", stripped)
         self.assertIn("real_sym", stripped)
+
+    def test_strip_if_zero_handles_if_1_else_and_early_return_ignores_if_0(self):
+        src = "#if 1\nEXPORT_SYMBOL(live_sym);\n#else\nEXPORT_SYMBOL(dead_sym);\n#endif\n"
+        stripped = export_ksu_symbols.strip_if_zero_blocks(src)
+        self.assertIn("live_sym", stripped)
+        self.assertNotIn("dead_sym", stripped)
+
+        c_src = (
+            "#if 0\nEXPORT_SYMBOL(foo_bar);\n#endif\n"
+            "int foo_bar(void)\n{\n\treturn 0;\n}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp, "foo.c")
+            fp.write_text(c_src, encoding="utf-8")
+            self.assertTrue(export_ksu_symbols.insert_export_in_c_file(fp, "foo_bar"))
+            out = fp.read_text(encoding="utf-8")
+            self.assertIn("EXPORT_SYMBOL_GPL(foo_bar);", out)
 
 
 SAMPLE_AOSP_MANIFEST = """<?xml version="1.0" encoding="UTF-8"?>
@@ -206,6 +305,40 @@ class TestSyncManifest(unittest.TestCase):
                     ws, "common", [{"src": ".clang-format", "dest": "../escape"}], []
                 )
 
+    def test_rejects_workspace_root_dest_dot_and_src_escape_and_symlink_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outer = Path(tmp)
+            ws = outer / "ws"
+            ws.mkdir()
+            common = ws / "common"
+            common.mkdir()
+            (common / "good.txt").write_text("ok\n", encoding="utf-8")
+            secret = outer / "secret.txt"
+            secret.write_text("ORIGINAL_SECRET", encoding="utf-8")
+
+            # 1. dest="." must be rejected (prevents shutil.rmtree(workspace))
+            with self.assertRaises(RuntimeError):
+                sync_manifest.ensure_within_workspace(ws, ".")
+
+            # 2. src escaping proj_root must be rejected
+            with self.assertRaises(RuntimeError):
+                sync_manifest.apply_link_and_copy_files(
+                    ws, "common", [{"src": "../../secret.txt", "dest": "leaked"}], []
+                )
+            with self.assertRaises(RuntimeError):
+                sync_manifest.apply_link_and_copy_files(
+                    ws, "common", [], [{"src": "../../secret.txt", "dest": "leaked_copy"}]
+                )
+
+            # 3. copyfile through a pre-existing leaf symlink must NEVER overwrite outside file
+            os.symlink(secret, ws / "sneaky_link")
+            sync_manifest.apply_link_and_copy_files(
+                ws, "common", [], [{"src": "good.txt", "dest": "sneaky_link"}]
+            )
+            self.assertEqual(secret.read_text(encoding="utf-8"), "ORIGINAL_SECRET")
+            self.assertFalse((ws / "sneaky_link").is_symlink())
+            self.assertEqual((ws / "sneaky_link").read_text(encoding="utf-8"), "ok\n")
+
 
 class TestAllowedSigners(unittest.TestCase):
     def test_repo_allowed_signers_matches_official_grapheneos_keys(self):
@@ -253,6 +386,14 @@ class TestAllowedSigners(unittest.TestCase):
             p.write_bytes(b"\xff\xfe\x00\x01")
             with self.assertRaises(RuntimeError):
                 check_allowed_signers.verify_allowed_signers(p)
+
+    def test_missing_ssh_keygen_raises_runtime_error(self):
+        with mock.patch.object(check_allowed_signers.subprocess, "run", side_effect=FileNotFoundError("no ssh-keygen")):
+            with self.assertRaises(RuntimeError) as ctx:
+                check_allowed_signers.verify_allowed_signers(
+                    REPO_ROOT / "keys" / "grapheneos_allowed_signers"
+                )
+            self.assertIn("ssh-keygen", str(ctx.exception))
 
 
 def _raw_reader(path: str | Path) -> bytes:
@@ -463,6 +604,153 @@ class TestVerifyPhase2Parity(unittest.TestCase):
                     decompress_fn=_raw_reader,
                 )
             self.assertIn("Missing required file", str(ctx.exception))
+
+    def test_release_regex_supports_future_6_19_and_cross_checks_build_info_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_k, orig_dtbo, orig_dtb, ci_dir = self._build_fixture(
+                Path(tmp),
+                orig_banner=b"Linux version 6.19.1-android18-1-g111111111111-muzel-4k (build)\x00",
+                ci_banner=b"Linux version 6.19.1-android18-1-g111111111111-dirty-muzel-4k (build)\x00",
+            )
+            res = verify_phase2_parity.verify_parity(
+                orig_kernel=orig_k,
+                orig_dtbo=orig_dtbo,
+                orig_dtb=orig_dtb,
+                ci_dir=ci_dir,
+                ota_ver="2026120600",
+                allow_userland_reuse=False,
+                decompress_fn=_raw_reader,
+            )
+            self.assertEqual(res["orig_rel"], "6.19.1-android18-1-g111111111111-muzel-4k")
+
+            # Mismatched kernel_release in BUILD_INFO.txt must fail closed
+            bi_path = ci_dir / "BUILD_INFO.txt"
+            bi_path.write_text(
+                bi_path.read_text(encoding="utf-8") + "kernel_release=6.18.99-wrong-muzel-4k\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError) as ctx:
+                verify_phase2_parity.verify_parity(
+                    orig_kernel=orig_k,
+                    orig_dtbo=orig_dtbo,
+                    orig_dtb=orig_dtb,
+                    ci_dir=ci_dir,
+                    ota_ver="2026120600",
+                    allow_userland_reuse=False,
+                    decompress_fn=_raw_reader,
+                )
+            self.assertIn("kernel_release", str(ctx.exception))
+
+    def test_parse_avb_info_strict_fails_closed_on_missing_or_nonzero_flags_or_ril(self):
+        sample_ok = (
+            '    algorithm_type: Sha256Rsa4096,\n'
+            '    rollback_index: 1796428800,\n'
+            '    flags: 0,\n'
+            '    rollback_index_location: 0,\n'
+            '    public_key: "deadbeef",\n'
+            '    partition_name: "boot",\n'
+            '    flags: 0,\n'
+        )
+        parsed = verify_phase2_parity.parse_avb_info_text(sample_ok, "vbmeta.img")
+        self.assertEqual(parsed["alg"], "Sha256Rsa4096")
+        self.assertEqual(parsed["ri"], 1796428800)
+        self.assertEqual(parsed["flags"], 0)
+        self.assertEqual(parsed["ril"], 0)
+        self.assertEqual(parsed["all_flags"], [0, 0])
+
+        # Missing header flags must raise (prevents None == None vacuous pass)
+        sample_missing = '    algorithm_type: None,\n    rollback_index: 0,\n    rollback_index_location: 0,\n'
+        with self.assertRaises(RuntimeError):
+            verify_phase2_parity.parse_avb_info_text(sample_missing, "init_boot.img")
+
+        # Non-zero descriptor flags (e.g. HASHING_DISABLED=2) must fail strict audit
+        sample_bad_desc = sample_ok[:-9] + '    flags: 2,\n'
+        parsed_bad = verify_phase2_parity.parse_avb_info_text(sample_bad_desc, "vbmeta.img")
+        self.assertEqual(parsed_bad["all_flags"], [0, 2])
+        with self.assertRaises(RuntimeError):
+            verify_phase2_parity.assert_avb_zero_flags(parsed_bad, "vbmeta.img")
+
+    def test_audit_ota_payload_manifests_catches_firmware_tamper_and_super_overflow(self):
+        base_parts = {
+            "abl": (3268608, "aa" * 32, 0),
+            "modem": (191406080, "bb" * 32, 0),
+            "pvmfw": (1048576, "cc" * 32, 0),
+            "boot": (67108864, "11" * 32, 0),
+            "dtbo": (16777216, "22" * 32, 0),
+            "init_boot": (8388608, "33" * 32, 0),
+            "vendor_kernel_boot": (67108864, "44" * 32, 0),
+            "system_dlkm": (12079104, "55" * 32, 9_000_000),
+            "vendor_dlkm": (38395904, "66" * 32, 18_000_000),
+            "system": (1687474176, "77" * 32, 1_100_000_000),
+            "vendor_boot": (67108864, "88" * 32, 0),
+            "vbmeta": (8192, "99" * 32, 0),
+        }
+        orig_m = {
+            "max_timestamp": 1796535492,
+            "security_patch_level": "2026-12-05",
+            "partitions": dict(base_parts),
+            "groups": {"google_dynamic_partitions": (8_527_020_032, ["system", "system_dlkm", "vendor_dlkm"])},
+        }
+        # Clean rescue modifies ONLY system, vendor_boot, vbmeta
+        resc_m = {
+            "max_timestamp": 1796535492,
+            "security_patch_level": "2026-12-05",
+            "partitions": {
+                **base_parts,
+                "system": (1687474176, "f1" * 32, 1_120_000_000),
+                "vendor_boot": (67108864, "f2" * 32, 0),
+                "vbmeta": (8192, "f3" * 32, 0),
+            },
+            "groups": orig_m["groups"],
+        }
+        verify_phase2_parity.audit_payload_manifest_pair(orig_m, resc_m, label="rescue", is_root=False)
+
+        # Tampering abl (hardware ARB firmware) must fail closed
+        tampered_fw = {**resc_m, "partitions": {**resc_m["partitions"], "abl": (3268608, "ff" * 32, 0)}}
+        with self.assertRaises(RuntimeError) as ctx:
+            verify_phase2_parity.audit_payload_manifest_pair(orig_m, tampered_fw, label="root", is_root=True)
+        self.assertIn("abl", str(ctx.exception))
+
+        # Timestamp drift must fail closed
+        tampered_ts = {**resc_m, "max_timestamp": 1796535400}
+        with self.assertRaises(RuntimeError) as ctx:
+            verify_phase2_parity.audit_payload_manifest_pair(orig_m, tampered_ts, label="rescue", is_root=False)
+        self.assertIn("max_timestamp", str(ctx.exception))
+
+        # Super dynamic partition + COW overflow must fail closed
+        overflow_super = {
+            **resc_m,
+            "groups": {"google_dynamic_partitions": (1_000_000_000, ["system", "system_dlkm", "vendor_dlkm"])},
+        }
+        with self.assertRaises(RuntimeError) as ctx:
+            verify_phase2_parity.audit_payload_manifest_pair(orig_m, overflow_super, label="root", is_root=True)
+        self.assertIn("google_dynamic_partitions", str(ctx.exception))
+
+
+class TestRepoShellAntiBrickGuards(unittest.TestCase):
+    def test_zero_find_pipe_grep_q_across_scripts_and_workflows(self):
+        import re
+
+        rx = re.compile(r"\bfind\b[^\n|]*\|\s*grep\s+[^\n]*-[a-zA-Z]*q")
+        hits = []
+        for pattern in ("scripts/*.sh", ".github/workflows/*.yml", ".github/workflows/*.yaml"):
+            for fp in sorted(REPO_ROOT.glob(pattern)):
+                for lineno, line in enumerate(fp.read_text(encoding="utf-8").splitlines(), 1):
+                    if line.lstrip().startswith("#"):
+                        continue
+                    if rx.search(line):
+                        hits.append(f"{fp.relative_to(REPO_ROOT)}:{lineno}: {line.strip()}")
+        self.assertEqual(hits, [], f"SIGPIPE-prone `find | grep -q` found: {hits}")
+
+    def test_verify_and_package_asserts_kernelsu_version_and_clean_heredoc(self):
+        txt = (REPO_ROOT / "scripts" / "verify_and_package.sh").read_text(encoding="utf-8")
+        self.assertIn("welcome to KernelSU version ", txt)
+        # Ensure BUILD_INFO.txt heredoc contains no $(...) command substitutions
+        import re
+
+        m = re.search(r'cat > "\$\{OUT_DIR\}/BUILD_INFO\.txt" <<EOF\n(.*?)\nEOF', txt, re.S)
+        self.assertIsNotNone(m, "BUILD_INFO.txt heredoc not found")
+        self.assertNotIn("$(", m.group(1), "Command substitution inside heredoc suppresses set -e!")
 
 
 if __name__ == "__main__":

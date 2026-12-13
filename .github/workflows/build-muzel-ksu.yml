@@ -19,12 +19,12 @@ on:
       ksu_sha:
         description: "Pinned 40-char Commit SHA for tiann/KernelSU"
         required: false
-        default: "4fa3fc726a2f21a62c6a13601027ec32bdc2ff57"
+        default: "fdd2012b811825045f757d6dc502707558f140f7"
         type: string
       ksu_version:
         description: "Static KSU_VERSION (30000 + commit count at ksu_sha)"
         required: false
-        default: "32747"
+        default: "32767"
         type: string
       force_build:
         description: "Force rebuild even if matching Release already exists"
@@ -63,6 +63,8 @@ jobs:
     steps:
       - name: Checkout CI repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Resolve upstream Stable tag via platform_manifest and deduplicate against Releases
         id: resolve
@@ -75,7 +77,9 @@ jobs:
           INPUT_KSU_VERSION: ${{ inputs.ksu_version }}
           INPUT_FORCE_BUILD: ${{ inputs.force_build }}
           SCRIPTS_DIR: ${{ github.workspace }}/scripts
-        run: python3 "${GITHUB_WORKSPACE}/scripts/resolve_upstream.py"
+        run: |
+          set -euo pipefail
+          python3 "${GITHUB_WORKSPACE}/scripts/resolve_upstream.py"
 
   build-muzel-ksu:
     name: Build muzel 6.18 + KernelSU LKM
@@ -89,6 +93,8 @@ jobs:
     steps:
       - name: Checkout CI repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Fetch pinned tiann/KernelSU and build signed-LKM-safe ksuinit-aarch64
         env:
@@ -214,6 +220,8 @@ jobs:
           git init -q
           git remote add origin https://github.com/GrapheneOS/kernel_pixel.git
           git fetch --depth=1 origin "refs/tags/${KERNEL_PIXEL_TAG}:refs/tags/${KERNEL_PIXEL_TAG}"
+          python3 "${GITHUB_WORKSPACE}/scripts/check_allowed_signers.py" \
+            "${GITHUB_WORKSPACE}/keys/grapheneos_allowed_signers"
           git -c gpg.format=ssh \
               -c "gpg.ssh.allowedSignersFile=${GITHUB_WORKSPACE}/keys/grapheneos_allowed_signers" \
               tag -v "${KERNEL_PIXEL_TAG}"
@@ -291,6 +299,7 @@ jobs:
           KSU_VERSION: ${{ needs.check-update.outputs.ksu_version }}
           RELEASE_TAG: ${{ needs.check-update.outputs.release_tag }}
         run: |
+          set -euo pipefail
           COMMON_SHA="$(git -C "${RUNNER_TEMP}/work/kernel_pixel/common" rev-parse HEAD 2>/dev/null || echo unavailable)"
           {
             echo "## Build Failed — Diagnostic Handoff Context"
@@ -319,6 +328,7 @@ jobs:
           KSU_VERSION: ${{ needs.check-update.outputs.ksu_version }}
           RELEASE_TAG: ${{ needs.check-update.outputs.release_tag }}
         run: |
+          set -euo pipefail
           {
             echo "## Pixel 10 (\`muzel\`) 6.18 + KernelSU LKM Build Summary"
             echo ""
@@ -375,7 +385,7 @@ jobs:
           set -euo pipefail
           cd "${RUNNER_TEMP}/release-assets"
           sha256sum -c SHA256SUMS.txt
-          if find . \( -name "*.pem" -o -name "*.key" -o -name "*.pk8" \) | grep -q .; then
+          if [[ -n "$(find . \( -name "*.pem" -o -name "*.key" -o -name "*.pk8" \) -print -quit)" ]]; then
             echo "ERROR: Private key artifact detected before release publication!" >&2
             exit 1
           fi
@@ -425,7 +435,7 @@ jobs:
             cat "${ASSETS_DIR}/SHA256SUMS.txt"
             echo '```'
             echo ""
-            echo "> Raw Kleaf \`.img\` files are intentionally omitted because GrapheneOS \`build_dist.sh\` signs only flat \`.ko\` modules. Repack official GrapheneOS OTA partitions offline using \`scripts/offline_patch_ota.sh\` (with \`avbroot\` + \`afsr\` + \`ksud\`) and your local offline keys."
+            echo "> Raw Kleaf \`.img\` files are intentionally omitted because GrapheneOS \`build_dist.sh\` signs only flat \`.ko\` modules. Repack official GrapheneOS OTA partitions offline using \`scripts/offline_patch_ota.sh --verify-attestation\` (verifying all 11 SLSA-attested assets, \`verify_phase2_parity.py\`, fail-closed AVB flags/rollback_index, and full 36-partition \`payload.bin\` parity) with your local offline keys. Always flash the kernel OTA BEFORE upgrading KernelSU Manager APK across UAPI versions."
           } > "${NOTES_FILE}"
 
           if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then

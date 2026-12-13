@@ -43,8 +43,8 @@ rm -rf \
   "${TARGET_KSU_DIR}/.gitignore" \
   "${TARGET_KSU_DIR}/.git"
 
-# Hard-assert zero symlinks inside common/drivers/kernelsu
-if find "${TARGET_KSU_DIR}" -type l | grep -q .; then
+# Hard-assert zero symlinks inside common/drivers/kernelsu (avoid find|grep -q SIGPIPE)
+if [[ -n "$(find "${TARGET_KSU_DIR}" -type l -print -quit)" ]]; then
   echo "ERROR: Symlink detected inside ${TARGET_KSU_DIR}; Bazel glob rejects cross-package symlinks!" >&2
   find "${TARGET_KSU_DIR}" -type l >&2
   exit 1

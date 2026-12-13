@@ -20,13 +20,32 @@ from __future__ import annotations
 
 import hashlib
 import re
+import struct
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from typing import Callable
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-RELEASE_RE = re.compile(rb"Linux version (6\.18[^\s\x00]+)")
+RELEASE_RE = re.compile(rb"Linux version (6\.\d+[^\s\x00]+)")
+
+# Allowed modified partitions in signed OTAs (all 23 Google hardware-ARB firmware
+# partitions + 4 untouched AVB partitions MUST remain 100% bit-for-bit identical)
+ALLOWED_RESCUE_DIFF_PARTITIONS = frozenset({"system", "vendor_boot", "vbmeta"})
+ALLOWED_ROOT_DIFF_PARTITIONS = frozenset(
+    {
+        "boot",
+        "dtbo",
+        "init_boot",
+        "vendor_kernel_boot",
+        "system_dlkm",
+        "vendor_dlkm",
+        "system",
+        "vendor_boot",
+        "vbmeta",
+    }
+)
 
 
 def sha256_file(path: str | Path) -> str:
@@ -89,11 +108,16 @@ def verify_parity(
     m_orig = RELEASE_RE.search(orig_raw)
     m_ci = RELEASE_RE.search(ci_raw)
     if not m_orig or not m_ci:
-        raise RuntimeError("Could not extract Linux 6.18 release string from official or CI Image.lz4")
+        raise RuntimeError("Could not extract Linux 6.x release string from official or CI Image.lz4")
     orig_rel = m_orig.group(1).decode("utf-8", "replace")
     ci_rel = m_ci.group(1).decode("utf-8", "replace")
     if ci_rel.replace("-dirty", "") != orig_rel:
         raise RuntimeError(f"Kernel release mismatch! official={orig_rel} vs ci={ci_rel}")
+    bi_rel = bi.get("kernel_release", "").strip()
+    if bi_rel and bi_rel != "unknown" and bi_rel != ci_rel:
+        raise RuntimeError(
+            f"CI BUILD_INFO.txt kernel_release ({bi_rel}) != CI Image.lz4 release ({ci_rel})!"
+        )
 
     # 2. Enforce cross-version opt-in and verify official OTA boot/kernel.img against
     #    CI BUILD_INFO official_image_lz4_sha256 (fail-closed whenever exact version is unproven)
@@ -157,7 +181,265 @@ def verify_parity(
     }
 
 
+def parse_avb_info_text(info: str, label: str = "image") -> dict:
+    """Strictly parse `avbroot avb info` output; fail closed on any missing field."""
+    m_alg = re.search(r"algorithm_type:\s*([A-Za-z0-9_]+),", info)
+    m_ri = re.search(r"rollback_index:\s*(\d+),", info)
+    m_fl = re.search(r"rollback_index:\s*\d+,\s*\n\s*flags:\s*(\d+),", info)
+    m_ril = re.search(r"rollback_index_location:\s*(\d+),", info)
+    m_pk = re.search(r'public_key:\s*"([0-9a-f]*)"', info)
+    parts = set(re.findall(r'partition_name:\s*"([^"]+)"', info))
+    all_flags = [int(x) for x in re.findall(r"flags:\s*(\d+),", info)]
+
+    missing = []
+    if not m_alg:
+        missing.append("algorithm_type")
+    if not m_ri:
+        missing.append("rollback_index")
+    if not m_fl:
+        missing.append("header flags")
+    if not m_ril:
+        missing.append("rollback_index_location")
+    if not all_flags:
+        missing.append("any flags")
+    if missing:
+        raise RuntimeError(
+            f"Fail-Closed: could not parse AVB metadata ({', '.join(missing)}) from {label}!"
+        )
+
+    return {
+        "alg": m_alg.group(1),
+        "ri": int(m_ri.group(1)),
+        "flags": int(m_fl.group(1)),
+        "ril": int(m_ril.group(1)),
+        "pk": m_pk.group(1) if m_pk else "",
+        "parts": parts,
+        "all_flags": all_flags,
+    }
+
+
+def assert_avb_zero_flags(meta: dict, label: str) -> None:
+    """Assert header flags, all descriptor flags, and rollback_index_location == 0."""
+    if meta["flags"] != 0 or any(f != 0 for f in meta["all_flags"]):
+        raise RuntimeError(
+            f"ERROR: {label} has non-zero AVB flags (header={meta['flags']}, all={meta['all_flags']}) — "
+            "dm-verity / AVB enforcement would be weakened!"
+        )
+    if meta["ril"] != 0:
+        raise RuntimeError(
+            f"ERROR: {label} has unexpected rollback_index_location={meta['ril']} (expected 0)!"
+        )
+
+
+def _pb_varint(buf: bytes, idx: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    while True:
+        if idx >= len(buf):
+            raise RuntimeError("Truncated varint in OTA payload manifest")
+        b = buf[idx]
+        idx += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, idx
+        shift += 7
+
+
+def _pb_fields(buf: bytes):
+    idx = 0
+    n = len(buf)
+    while idx < n:
+        key, idx = _pb_varint(buf, idx)
+        field_no, wire_type = key >> 3, key & 7
+        if wire_type == 0:
+            v, idx = _pb_varint(buf, idx)
+            yield field_no, wire_type, v
+        elif wire_type == 2:
+            length, idx = _pb_varint(buf, idx)
+            if idx + length > n:
+                raise RuntimeError("Truncated length-delimited field in OTA payload manifest")
+            yield field_no, wire_type, buf[idx : idx + length]
+            idx += length
+        elif wire_type == 5:
+            yield field_no, wire_type, buf[idx : idx + 4]
+            idx += 4
+        elif wire_type == 1:
+            yield field_no, wire_type, buf[idx : idx + 8]
+            idx += 8
+        else:
+            raise RuntimeError(f"Unsupported protobuf wire type {wire_type} in OTA payload manifest")
+
+
+def parse_ota_payload_manifest(ota_zip_path: str | Path) -> dict:
+    """Parse Android OTA payload.bin DeltaArchiveManifest directly from zip (zero extraction)."""
+    path = Path(ota_zip_path)
+    with zipfile.ZipFile(path) as zf:
+        zi = zf.getinfo("payload.bin")
+        with open(path, "rb") as fh:
+            fh.seek(zi.header_offset)
+            lhdr = fh.read(30)
+            if lhdr[:4] != b"PK\x03\x04":
+                raise RuntimeError(f"Invalid zip local header for payload.bin in {path}")
+            name_len, extra_len = struct.unpack("<HH", lhdr[26:30])
+            fh.seek(zi.header_offset + 30 + name_len + extra_len)
+            magic = fh.read(4)
+            if magic != b"CrAU":
+                raise RuntimeError(f"Invalid payload.bin magic in {path}: {magic!r}")
+            version, manifest_size = struct.unpack(">QQ", fh.read(16))
+            if version >= 2:
+                fh.read(4)  # metadata_signature_size
+            manifest_bytes = fh.read(manifest_size)
+
+    max_timestamp = None
+    security_patch_level = None
+    partitions: dict[str, tuple[int, str, int]] = {}
+    groups: dict[str, tuple[int, list[str]]] = {}
+
+    for fno, wt, val in _pb_fields(manifest_bytes):
+        if fno == 14 and wt == 0:
+            max_timestamp = int(val)
+        elif fno == 18 and wt == 2:
+            security_patch_level = val.decode("utf-8", "replace")
+        elif fno == 13 and wt == 2:
+            pname = None
+            psize = None
+            phash = None
+            est_cow = 0
+            for pf, pwt, pval in _pb_fields(val):
+                if pf == 1 and pwt == 2:
+                    pname = pval.decode("utf-8", "replace")
+                elif pf == 7 and pwt == 2:
+                    for nf, nwt, nval in _pb_fields(pval):
+                        if nf == 1 and nwt == 0:
+                            psize = int(nval)
+                        elif nf == 2 and nwt == 2:
+                            phash = nval.hex()
+                elif pf == 19 and pwt == 0:
+                    est_cow = int(pval)
+            if pname is None or psize is None or phash is None:
+                raise RuntimeError(f"Incomplete PartitionUpdate entry in {path}: {pname!r}")
+            partitions[pname] = (psize, phash, est_cow)
+        elif fno == 15 and wt == 2:
+            for gf, gwt, gval in _pb_fields(val):
+                if gf == 1 and gwt == 2:
+                    gname = None
+                    gsize = 0
+                    gparts: list[str] = []
+                    for sf, swt, sval in _pb_fields(gval):
+                        if sf == 1 and swt == 2:
+                            gname = sval.decode("utf-8", "replace")
+                        elif sf == 2 and swt == 0:
+                            gsize = int(sval)
+                        elif sf == 3 and swt == 2:
+                            gparts.append(sval.decode("utf-8", "replace"))
+                    if gname:
+                        groups[gname] = (gsize, gparts)
+
+    if not partitions:
+        raise RuntimeError(f"No partitions parsed from payload.bin in {path}")
+    return {
+        "max_timestamp": max_timestamp,
+        "security_patch_level": security_patch_level,
+        "partitions": partitions,
+        "groups": groups,
+    }
+
+
+def audit_payload_manifest_pair(
+    orig_m: dict,
+    signed_m: dict,
+    *,
+    label: str,
+    is_root: bool,
+) -> dict:
+    """Assert all untouched partitions (incl. all 23 Google ARB firmware partitions),
+    timestamps, SPL, and super dynamic group + COW headroom."""
+    if signed_m.get("max_timestamp") != orig_m.get("max_timestamp"):
+        raise RuntimeError(
+            f"ERROR: {label} payload max_timestamp drifted: "
+            f"{signed_m.get('max_timestamp')} != official {orig_m.get('max_timestamp')}"
+        )
+    if signed_m.get("security_patch_level") != orig_m.get("security_patch_level"):
+        raise RuntimeError(
+            f"ERROR: {label} payload security_patch_level drifted: "
+            f"{signed_m.get('security_patch_level')} != official {orig_m.get('security_patch_level')}"
+        )
+
+    orig_parts = orig_m["partitions"]
+    signed_parts = signed_m["partitions"]
+    if set(orig_parts.keys()) != set(signed_parts.keys()):
+        raise RuntimeError(
+            f"ERROR: {label} partition set mismatch! "
+            f"missing={sorted(set(orig_parts) - set(signed_parts))}, "
+            f"extra={sorted(set(signed_parts) - set(orig_parts))}"
+        )
+
+    allowed_diff = ALLOWED_ROOT_DIFF_PARTITIONS if is_root else ALLOWED_RESCUE_DIFF_PARTITIONS
+    unchanged = 0
+    changed: list[str] = []
+    unexpected: list[str] = []
+    for pname in sorted(orig_parts.keys()):
+        osize, ohash, _ = orig_parts[pname]
+        ssize, shash, _ = signed_parts[pname]
+        if (osize, ohash) == (ssize, shash):
+            unchanged += 1
+        else:
+            changed.append(pname)
+            if pname not in allowed_diff:
+                unexpected.append(pname)
+
+    if unexpected:
+        raise RuntimeError(
+            f"ERROR: {label} unexpectedly modified protected partition(s) "
+            f"(hardware-ARB firmware or non-target AVB): {unexpected}!"
+        )
+
+    # Verify super dynamic partition group capacity (members + estimated VAB COW)
+    group_margins: dict[str, int] = {}
+    for gname, (gsize, members) in signed_m.get("groups", {}).items():
+        if gsize <= 0 or not members:
+            continue
+        used = sum(signed_parts[m][0] for m in members if m in signed_parts)
+        cow = sum(signed_parts[m][2] for m in members if m in signed_parts)
+        total = used + cow
+        if total > gsize:
+            raise RuntimeError(
+                f"ERROR: {label} dynamic group {gname} overflow! "
+                f"partitions({used:,} B) + est_cow({cow:,} B) = {total:,} B > group size {gsize:,} B"
+            )
+        group_margins[gname] = gsize - total
+
+    return {
+        "total_partitions": len(orig_parts),
+        "unchanged_partitions": unchanged,
+        "changed_partitions": changed,
+        "group_margins": group_margins,
+    }
+
+
 def main(argv: list[str]) -> int:
+    if len(argv) == 6 and argv[1] == "--audit-payload":
+        orig_ota, signed_ota, label, mode = argv[2:6]
+        if mode not in ("root", "rescue"):
+            print(f"ERROR: Invalid mode {mode!r} (expected root or rescue)", file=sys.stderr)
+            return 2
+        try:
+            orig_m = parse_ota_payload_manifest(orig_ota)
+            signed_m = parse_ota_payload_manifest(signed_ota)
+            res = audit_payload_manifest_pair(
+                orig_m, signed_m, label=label, is_root=(mode == "root")
+            )
+        except RuntimeError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        margins = ", ".join(f"{k}={v // (1024 * 1024)} MiB free" for k, v in res["group_margins"].items())
+        print(
+            f"  [OK] {label} payload manifest: {res['unchanged_partitions']}/{res['total_partitions']} "
+            f"partitions BIT-FOR-BIT identical (incl. all 23 firmware partitions), "
+            f"changed={res['changed_partitions']}, super headroom: {margins or 'n/a'}"
+        )
+        return 0
+
     if len(argv) != 7:
         print(
             "Usage: verify_phase2_parity.py <orig_kernel> <orig_dtbo> <orig_dtb> "

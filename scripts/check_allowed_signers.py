@@ -62,12 +62,15 @@ def verify_allowed_signers(path: str | Path) -> dict:
                 f"Unexpected allowed_signers entry on line {lineno} (expected principal {EXPECTED_PRINCIPAL})"
             )
 
-    proc = subprocess.run(
-        ["ssh-keygen", "-lf", str(file_path)],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc = subprocess.run(
+            ["ssh-keygen", "-lf", str(file_path)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"ssh-keygen not found in PATH: {exc}") from exc
     if proc.returncode != 0:
         raise RuntimeError(f"ssh-keygen -lf failed on {file_path}: {proc.stderr.strip()}")
 
