@@ -7,17 +7,20 @@
 #   interactively on /dev/tty for avb.key and ota.key passphrases.
 # - Portable across macOS (ARM64/x86_64) and Linux.
 # - Verifies official GrapheneOS OTA (when official public keys are provided),
-#   pre-device == frankel, CI SHA256SUMS.txt, optional GitHub provenance attestations,
-#   exact version match (or explicit --allow-userland-only-reuse), dtbo determinism,
-#   Image.lz4 embedded signing_key.x509 DER, single RANDSTRUCT vermagic across all
-#   modules, zero compressed .ko.* or missing ramdisk modules, dep_diffs == 0,
-#   --force-feature adb_root=0 kernel lock, init.real == original /init, dynamic
-#   Boot Header v4 os_version preservation, and dynamic rollback_index/flags/
+#   pre-device == frankel, CI SHA256SUMS.txt, optional GitHub provenance attestations
+#   across all 9 consumed CI files, exact version match (or explicit
+#   --allow-userland-only-reuse backed by official_image_lz4_sha256), dtbo & dtb
+#   bit-for-bit parity, Image.lz4 embedded signing_key.x509 DER, single RANDSTRUCT
+#   vermagic across all modules, zero compressed .ko.* or missing ramdisk modules,
+#   dep_diffs == 0, --force-feature adb_root=0 kernel lock, init.real == original /init,
+#   dynamic Boot Header v4 os_version preservation, and dynamic rollback_index/flags/
 #   descriptor parity across single-root vbmeta and all AVB partitions.
 # - Always generates BOTH the Daily Root OTA and a same-key Pure Stock-Kernel
 #   Rootless Emergency Rescue OTA (--rootless) unless --no-rescue is specified.
 
 set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 usage() {
   cat <<'EOF'
@@ -41,7 +44,7 @@ Optional:
   --expected-pkmd-sha256 <h>  Optional 64-hex SHA-256 assertion on your --pkmd-avb
   --verify-attestation        Verify CI artifact provenance via `gh attestation verify`
   --repo <owner/name>         GitHub repo for attestation verify (default: Jay-Void-BA/pixel10-gos-2b-kernel)
-  --allow-userland-only-reuse Permit reusing a prior CI build ONLY when OTA kernel/dtbo match
+  --allow-userland-only-reuse Permit reusing a prior CI build ONLY when official_image_lz4_sha256, dtbo, dtb & kernel match
   --no-rescue                 Skip generating the same-key stock-kernel rescue OTA (not recommended)
   --tmp-dir <dir>             Temporary working directory root (default: <out-dir>/.phase2_tmp)
   -h, --help                  Show this help
@@ -117,6 +120,10 @@ if [[ ! -d "${CI_DIR}" ]]; then
   echo "ERROR: CI directory not found: ${CI_DIR}" >&2
   exit 1
 fi
+if [[ ! -f "${SCRIPT_DIR}/verify_phase2_parity.py" ]]; then
+  echo "ERROR: Missing helper script: ${SCRIPT_DIR}/verify_phase2_parity.py" >&2
+  exit 1
+fi
 
 mkdir -p "${OUT_DIR}"
 if [[ -z "${TMP_ROOT}" ]]; then
@@ -182,7 +189,7 @@ if [[ "${VERIFY_ATTESTATION}" -eq 1 ]]; then
   fi
   echo "  Verifying GitHub build provenance attestations..."
   SIGNER_WF="${ATTEST_REPO}/.github/workflows/build-muzel-ksu.yml"
-  for asset in Image.lz4 dtb.img dtbo.img kernelsu.ko ksuinit-aarch64 signed-modules.tar.zst; do
+  for asset in Image.lz4 dtb.img dtbo.img kernelsu.ko ksuinit-aarch64 signed-modules.tar.zst signing_key.x509 BUILD_INFO.txt SHA256SUMS.txt; do
     gh attestation verify "${CI_DIR}/${asset}" \
       --repo "${ATTEST_REPO}" \
       --signer-workflow "${SIGNER_WF}" \
@@ -250,13 +257,17 @@ if ci_stable and ci_stable != "unknown":
             raise SystemExit(f"ERROR: Refusing downgrade reuse: OTA {ota_ver} < CI {ci_stable}!")
         print(
             f"  [WARN] Userland-only reuse mode enabled: OTA={ota_ver}, CI={ci_stable} "
-            "(strict dtbo + kernel release + module parity still enforced!)",
+            "(strict official_image_lz4_sha256 + dtbo + dtb + kernel release + module parity still enforced!)",
             file=sys.stderr,
         )
     else:
         print(f"  [OK] Exact version match: frankel OTA={ota_ver} == CI frankel_stable={ci_stable}", file=sys.stderr)
 else:
-    print(f"  [WARN] CI BUILD_INFO.txt has no frankel_stable field; relying on dtbo + kernel release checks", file=sys.stderr)
+    print(
+        "  [WARN] CI BUILD_INFO.txt has no frankel_stable field; "
+        "relying on official_image_lz4_sha256 + dtbo + dtb + kernel release checks",
+        file=sys.stderr,
+    )
 
 # Zero-trust offline check: signing_key.x509 DER literally embedded inside Image.lz4
 cert_der = open(os.path.join(ci_dir, "signing_key.x509"), "rb").read()
@@ -271,14 +282,14 @@ PY
 mkdir -p "${WORK}/orig" "${WORK}/ci_mods" "${WORK}/staged"
 zstd -d -c "${CI_DIR}/signed-modules.tar.zst" | tar -C "${WORK}/ci_mods" -xf -
 
-echo "=== [3/8] Extract official partitions & verify kernel/dtbo parity ==="
+echo "=== [3/8] Extract official partitions & verify kernel/official-image/dtbo/dtb parity ==="
 "${AVBROOT_BIN}" ota extract --log-level warn \
   --input "${OTA_IN}" \
   --directory "${WORK}/orig" \
   -p vbmeta -p boot -p dtbo -p init_boot -p vendor_kernel_boot -p system_dlkm -p vendor_dlkm
 
-# Assemble boot.img & verify stock boot.img kernel release matches CI kernel_release (minus -dirty)
-mkdir -p "${WORK}/boot/b"
+# Unpack official boot.img, dtbo.img, and vendor_kernel_boot.img before staging anything
+mkdir -p "${WORK}/boot/b" "${WORK}/dtbo" "${WORK}/vkb/b"
 "${AVBROOT_BIN}" avb unpack \
   -i "${WORK}/orig/boot.img" \
   --output-info "${WORK}/boot/avb.toml" \
@@ -288,48 +299,27 @@ mkdir -p "${WORK}/boot/b"
   "${AVBROOT_BIN}" boot unpack -i ../raw_orig.img -q
 )
 
-# Unpack official dtbo.img raw & assert bit-for-bit equality with CI dtbo.img (catches vendor driver drift!)
-mkdir -p "${WORK}/dtbo"
 "${AVBROOT_BIN}" avb unpack \
   -i "${WORK}/orig/dtbo.img" \
   --output-info "${WORK}/dtbo/avb.toml" \
   --output-raw "${WORK}/dtbo/raw_orig.img" -q
 
-python3 - "${WORK}/boot/b/kernel.img" "${WORK}/dtbo/raw_orig.img" "${CI_DIR}" <<'PY'
-import hashlib, os, re, subprocess, sys
+"${AVBROOT_BIN}" avb unpack \
+  -i "${WORK}/orig/vendor_kernel_boot.img" \
+  --output-info "${WORK}/vkb/avb.toml" \
+  --output-raw "${WORK}/vkb/raw_orig.img" -q
+(
+  cd "${WORK}/vkb/b"
+  "${AVBROOT_BIN}" boot unpack -i ../raw_orig.img -q
+)
 
-orig_k, orig_dtbo, ci_dir = sys.argv[1:4]
-
-def sha256_file(p):
-    h = hashlib.sha256()
-    with open(p, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-# 1. Compare stock kernel release vs CI kernel_release (stripping -dirty)
-orig_raw = subprocess.check_output(["lz4", "-d", "-c", orig_k])
-ci_raw = subprocess.check_output(["lz4", "-d", "-c", os.path.join(ci_dir, "Image.lz4")])
-m_orig = re.search(rb"Linux version (6\.18[^\s\x00]+)", orig_raw)
-m_ci = re.search(rb"Linux version (6\.18[^\s\x00]+)", ci_raw)
-if not m_orig or not m_ci:
-    raise SystemExit("ERROR: Could not extract Linux 6.18 release string from official or CI Image.lz4")
-orig_rel = m_orig.group(1).decode("utf-8", "replace")
-ci_rel = m_ci.group(1).decode("utf-8", "replace")
-if ci_rel.replace("-dirty", "") != orig_rel:
-    raise SystemExit(f"ERROR: Kernel release mismatch! official={orig_rel} vs ci={ci_rel}")
-print(f"  [OK] Kernel release base match: official={orig_rel} <-> ci={ci_rel}")
-
-# 2. Compare official raw dtbo.img vs CI dtbo.img (catches vendor-module-only updates like 2026113000 vs 2026120400!)
-h_orig_dtbo = sha256_file(orig_dtbo)
-h_ci_dtbo = sha256_file(os.path.join(ci_dir, "dtbo.img"))
-if h_orig_dtbo != h_ci_dtbo:
-    raise SystemExit(
-        f"ERROR: Official dtbo.img ({h_orig_dtbo[:16]}...) != CI dtbo.img ({h_ci_dtbo[:16]}...)! "
-        "This indicates kernel/device-tree mismatch between OTA and CI artifacts."
-    )
-print(f"  [OK] dtbo.img bit-for-bit match with official OTA ({h_orig_dtbo[:16]}...)")
-PY
+python3 "${SCRIPT_DIR}/verify_phase2_parity.py" \
+  "${WORK}/boot/b/kernel.img" \
+  "${WORK}/dtbo/raw_orig.img" \
+  "${WORK}/vkb/b/dtb.img" \
+  "${CI_DIR}" \
+  "${OTA_VER}" \
+  "${ALLOW_USERLAND_REUSE}"
 
 cp -f "${CI_DIR}/Image.lz4" "${WORK}/boot/b/kernel.img"
 (
@@ -348,16 +338,7 @@ cp -f "${CI_DIR}/Image.lz4" "${WORK}/boot/b/kernel.img"
 echo "  [OK] Staged boot.img & dtbo.img"
 
 echo "=== [4/8] Assemble vendor_kernel_boot, system_dlkm & vendor_dlkm (Fail-Closed module parity) ==="
-mkdir -p "${WORK}/vkb/b"
-"${AVBROOT_BIN}" avb unpack \
-  -i "${WORK}/orig/vendor_kernel_boot.img" \
-  --output-info "${WORK}/vkb/avb.toml" \
-  --output-raw "${WORK}/vkb/raw_orig.img" -q
-(
-  cd "${WORK}/vkb/b"
-  "${AVBROOT_BIN}" boot unpack -i ../raw_orig.img -q
-  cp -f "${CI_DIR}/dtb.img" ./dtb.img
-)
+cp -f "${CI_DIR}/dtb.img" "${WORK}/vkb/b/dtb.img"
 
 # Handle all ramdisk.img.* (fail-closed if unexpected count or compressed .ko.*)
 RAMDISKS=()

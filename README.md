@@ -6,7 +6,7 @@ Reproducible GitHub Actions kernel builder for **Google Pixel 10 (`frankel` / Te
 
 - **Zero private keys in CI**: This repository and its workflows never store, accept, or access AVB (`avb.key`) or OTA (`ota.key`) signing keys. All `.ko` modules are signed with Kleaf's ephemeral per-build RSA-4096 key (discarded inside the runner); all `init_boot` patching and OTA/AVB re-signing happen offline via [`scripts/offline_patch_ota.sh`](scripts/offline_patch_ota.sh).
 - **Cryptographic upstream & build verification**:
-  - `GrapheneOS/kernel_pixel` tags are verified via **`git tag -v` SSH Ed25519 signature** against static official [`keys/grapheneos_allowed_signers`](keys/grapheneos_allowed_signers), plus exact 40-char Commit SHA matching.
+  - `GrapheneOS/kernel_pixel` tags are verified via **`git tag -v` SSH ECDSA P-521 / Ed25519 signature** against static official [`keys/grapheneos_allowed_signers`](keys/grapheneos_allowed_signers), plus exact 40-char Commit SHA matching.
   - `GrapheneOS/platform_manifest` (`device_google_laguna-kernels_6.18`, Pixel 10 `muzel`'s authoritative prebuilt kernel repo) prevents Alpha/Beta kernel contamination onto Stable releases, supports non-`00` hotfix tags (`YYYYMMDD01`), and fails closed on major kernel jumps (e.g. `6.18 → 6.19`).
   - `tiann/KernelSU` is pinned to an audited 40-char Commit SHA (never auto-tracking `main`), compiled with pinned Rust toolchain (`1.100.1` + `--locked`) and Android NDK r29/r28/r27 (never `--allow-multiple-definition` on PID 1 `ksuinit`).
   - All third-party GitHub Actions are pinned to 40-char Commit SHAs (enforced automatically by [`.github/workflows/ci-lint.yml`](.github/workflows/ci-lint.yml) and kept current by [`.github/dependabot.yml`](.github/dependabot.yml)).
@@ -29,7 +29,7 @@ Reproducible GitHub Actions kernel builder for **Google Pixel 10 (`frankel` / Te
    - `check-update` (`contents: read`): resolves `frankel-stable` via `platform_manifest`, handles userland-only updates and mid-week hotfixes without Alpha drift, and hashes only the explicit 5-script build allowlist (`scripts_sha8`).
    - `build-muzel-ksu` (`contents: read`): builds signed-LKM-safe `ksuinit-aarch64`, SSH-verifies `GrapheneOS/kernel_pixel`, applies MTE & minimal symbol-export patches, runs Kleaf, executes full OpenSSL CMS + hardening + size + leak audits, and emits a failure diagnostic summary (`if: failure()`) on upstream drift.
    - `publish-release` (`contents: write`, `id-token: write`, `attestations: write`): re-verifies `SHA256SUMS.txt` and zero private keys, generates SLSA build provenance attestations, and publishes a lean ~35 MiB GitHub Release.
-2. **[`.github/workflows/ci-lint.yml`](.github/workflows/ci-lint.yml)** (~20s guard on every `push` / `pull_request`): runs `shellcheck`, `py_compile`, offline Python unit tests (`tests/test_ci_scripts.py`), 40-char Action SHA-pinning check, `allowed_signers` fingerprint check, and zero-secret/zero-PII scan.
+2. **[`.github/workflows/ci-lint.yml`](.github/workflows/ci-lint.yml)** (~20s guard on every `push` / `pull_request`): runs `shellcheck`, `py_compile`, offline Python unit tests (`tests/test_ci_scripts.py`), 40-char Action SHA-pinning check, `allowed_signers` SHA-256 & multi-key fingerprint check, and zero-secret/zero-PII scan.
 3. **[`.github/dependabot.yml`](.github/dependabot.yml)**: weekly automated GitHub Actions updates preserving 40-char SHA pins.
 
 ## Release Outputs (~35 MiB Lean Payload)

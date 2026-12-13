@@ -67,16 +67,10 @@ jobs:
           print(f"[OK] All {count} GitHub Action reference(s) pinned to 40-char Commit SHAs")
           PY
 
-      - name: Verify GrapheneOS official SSH allowed_signers key fingerprint
+      - name: Verify GrapheneOS official SSH allowed_signers keys and SHA-256
         run: |
           set -euo pipefail
-          FP="$(ssh-keygen -lf keys/grapheneos_allowed_signers | awk '{print $2}')"
-          EXPECTED="SHA256:AhgHif0mei+9aNyKLfMZBh2yptHdw/aN7Tlh/j2eFwM"
-          echo "GrapheneOS allowed_signers fingerprint: ${FP}"
-          if [[ "${FP}" != "${EXPECTED}" ]]; then
-            echo "ERROR: Unexpected allowed_signers fingerprint (expected ${EXPECTED})!" >&2
-            exit 1
-          fi
+          python3 scripts/check_allowed_signers.py keys/grapheneos_allowed_signers
 
       - name: Public repository zero-secret & zero-PII hygiene guard
         run: |

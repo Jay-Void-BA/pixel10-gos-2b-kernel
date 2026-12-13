@@ -437,9 +437,16 @@ if [[ -n "${KSU_META_FILE:-}" && -f "${KSU_META_FILE}" ]]; then
   NDK_VERSION_META="$(grep '^ndk_version=' "${KSU_META_FILE}" | cut -d= -f2- || echo unknown)"
 fi
 
+OFFICIAL_IMG_SHA="${OFFICIAL_IMAGE_LZ4_SHA256:-unknown}"
+if [[ "${OFFICIAL_IMG_SHA}" != "unknown" && ! "${OFFICIAL_IMG_SHA}" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "ERROR: Malformed OFFICIAL_IMAGE_LZ4_SHA256: ${OFFICIAL_IMG_SHA}" >&2
+  exit 1
+fi
+
 cat > "${OUT_DIR}/BUILD_INFO.txt" <<EOF
 frankel_stable=${FRANKEL_STABLE:-unknown}
 prebuilt_kernel_rev=${PREBUILT_KERNEL_REV:-unknown}
+official_image_lz4_sha256=${OFFICIAL_IMG_SHA}
 kernel_pixel_tag=${KERNEL_PIXEL_TAG:-unknown}
 kernel_pixel_sha=${KERNEL_PIXEL_SHA:-unknown}
 common_sha=${COMMON_SHA}

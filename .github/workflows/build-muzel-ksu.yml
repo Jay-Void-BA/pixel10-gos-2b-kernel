@@ -162,12 +162,45 @@ jobs:
             libssl-dev \
             libelf-dev \
             ca-certificates \
+            curl \
             git \
             python3
           git config --global user.name "Kernel Builder"
           git config --global user.email "builder@localhost"
           git config --global color.ui false
           repo --version
+
+      - name: Compute official prebuilt Image.lz4 SHA-256 anchor for Phase 2 parity
+        id: official-image
+        env:
+          PREBUILT_KERNEL_REV: ${{ needs.check-update.outputs.prebuilt_kernel_rev }}
+        run: |
+          set -euo pipefail
+          if [[ "${PREBUILT_KERNEL_REV}" =~ ^[0-9a-f]{40}$ ]]; then
+            TMP_IMG="${RUNNER_TEMP}/official_Image.lz4"
+            curl --retry 3 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${TMP_IMG}" \
+              "https://raw.githubusercontent.com/GrapheneOS/device_google_laguna-kernels_6.18/${PREBUILT_KERNEL_REV}/grapheneos/muzel/Image.lz4"
+            OFFICIAL_SHA="$(python3 - "${TMP_IMG}" <<'PY'
+          import hashlib, sys
+          path = sys.argv[1]
+          with open(path, "rb") as fh:
+              magic = fh.read(4)
+              if magic != b"\x02\x21\x4c\x18":
+                  raise SystemExit(f"ERROR: Unexpected LZ4 legacy magic in official Image.lz4: {magic.hex()}")
+              h = hashlib.sha256(magic)
+              for chunk in iter(lambda: fh.read(1 << 20), b""):
+                  h.update(chunk)
+          print(h.hexdigest())
+          PY
+            )"
+            rm -f "${TMP_IMG}"
+            echo "official_image_lz4_sha256=${OFFICIAL_SHA}"
+            echo "sha256=${OFFICIAL_SHA}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "PREBUILT_KERNEL_REV=${PREBUILT_KERNEL_REV} is not a 40-char SHA; setting official_image_lz4_sha256=unknown"
+            echo "sha256=unknown" >> "${GITHUB_OUTPUT}"
+          fi
 
       - name: Fetch GrapheneOS/kernel_pixel and verify official SSH tag signature
         env:
@@ -230,6 +263,7 @@ jobs:
         env:
           FRANKEL_STABLE: ${{ needs.check-update.outputs.frankel_stable }}
           PREBUILT_KERNEL_REV: ${{ needs.check-update.outputs.prebuilt_kernel_rev }}
+          OFFICIAL_IMAGE_LZ4_SHA256: ${{ steps.official-image.outputs.sha256 }}
           KERNEL_PIXEL_TAG: ${{ needs.check-update.outputs.kernel_pixel_tag }}
           KERNEL_PIXEL_SHA: ${{ needs.check-update.outputs.kernel_pixel_sha }}
           KSU_SHA: ${{ needs.check-update.outputs.ksu_sha }}

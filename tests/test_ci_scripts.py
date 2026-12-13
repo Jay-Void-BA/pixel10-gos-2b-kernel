@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Unit tests for CI automation scripts (resolve_upstream.py, patch_ksu_mte.py,
-and export_ksu_symbols.py). Runs fully offline with mocked HTTP calls."""
+export_ksu_symbols.py, sync_manifest.py, check_allowed_signers.py, and
+verify_phase2_parity.py). Runs fully offline with mocked HTTP calls."""
 
 from __future__ import annotations
 
+import hashlib
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -14,10 +18,12 @@ from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
+import check_allowed_signers  # noqa: E402
 import export_ksu_symbols  # noqa: E402
 import patch_ksu_mte  # noqa: E402
 import resolve_upstream  # noqa: E402
 import sync_manifest  # noqa: E402
+import verify_phase2_parity  # noqa: E402
 
 
 SAMPLE_MANIFEST_618 = """<?xml version="1.0" encoding="UTF-8"?>
@@ -199,6 +205,264 @@ class TestSyncManifest(unittest.TestCase):
                 sync_manifest.apply_link_and_copy_files(
                     ws, "common", [{"src": ".clang-format", "dest": "../escape"}], []
                 )
+
+
+class TestAllowedSigners(unittest.TestCase):
+    def test_repo_allowed_signers_matches_official_grapheneos_keys(self):
+        result = check_allowed_signers.verify_allowed_signers(
+            REPO_ROOT / "keys" / "grapheneos_allowed_signers"
+        )
+        self.assertEqual(
+            result["sha256"],
+            "e961fb1f44a4c069ca44d311a98ebecf2dc7fee39d5485629b8d66ec8bec98b3",
+        )
+        self.assertEqual(
+            set(result["fingerprints"]),
+            {
+                "SHA256:76bgcCAUVFSZK6VuQm/f1VyzoXGATL7R9ib+b8RIzDc",
+                "SHA256:AhgHif0mei+9aNyKLfMZBh2yptHdw/aN7Tlh/j2eFwM",
+            },
+        )
+
+    def test_rejects_legacy_single_key_file(self):
+        legacy = (
+            "contact@grapheneos.org ssh-ed25519 "
+            "AAAAC3NzaC1lZDI1NTE5AAAAIIUg/m5CoP83b0rfSCzYSVA4cw4ir49io5GPoxbgxdJE\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp, "allowed_signers")
+            p.write_text(legacy, encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                check_allowed_signers.verify_allowed_signers(p)
+
+    def test_rejects_injected_rogue_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp, "allowed_signers")
+            p.write_text(
+                check_allowed_signers.OFFICIAL_ALLOWED_SIGNERS
+                + "attacker@example.com ssh-ed25519 "
+                + "AAAAC3NzaC1lZDI1NTE5AAAAIIUg/m5CoP83b0rfSCzYSVA4cw4ir49io5GPoxbgxdJE\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError):
+                check_allowed_signers.verify_allowed_signers(p)
+
+    def test_rejects_non_utf8_file_with_runtime_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp, "allowed_signers")
+            p.write_bytes(b"\xff\xfe\x00\x01")
+            with self.assertRaises(RuntimeError):
+                check_allowed_signers.verify_allowed_signers(p)
+
+
+def _raw_reader(path: str | Path) -> bytes:
+    return Path(path).read_bytes()
+
+
+class TestVerifyPhase2Parity(unittest.TestCase):
+    def _build_fixture(
+        self,
+        tmp: Path,
+        *,
+        orig_banner: bytes = b"Linux version 6.18.66-android17-6-g2938dcca8d10-muzel-4k (build)\x00",
+        ci_banner: bytes = b"Linux version 6.18.66-android17-6-g2938dcca8d10-dirty-muzel-4k (build)\x00",
+        orig_extra: bytes = b"A",
+        official_img_sha: str | None = "AUTO",
+        orig_dtbo: bytes = b"DTBO_BYTES",
+        ci_dtbo: bytes = b"DTBO_BYTES",
+        orig_dtb: bytes = b"DTB_BYTES",
+        ci_dtb: bytes = b"DTB_BYTES",
+        ci_stable: str = "2026120600",
+        use_real_lz4: bool = False,
+    ):
+        orig_k = tmp / "orig_kernel.img"
+        orig_dtbo_p = tmp / "orig_dtbo.img"
+        orig_dtb_p = tmp / "orig_dtb.img"
+        ci_dir = tmp / "ci"
+        ci_dir.mkdir()
+
+        def encode(data: bytes) -> bytes:
+            if use_real_lz4:
+                return subprocess.check_output(["lz4", "-l", "-c"], input=data)
+            return data
+
+        orig_k_bytes = encode(orig_banner + orig_extra)
+        orig_k.write_bytes(orig_k_bytes)
+        (ci_dir / "Image.lz4").write_bytes(encode(ci_banner))
+        orig_dtbo_p.write_bytes(orig_dtbo)
+        (ci_dir / "dtbo.img").write_bytes(ci_dtbo)
+        orig_dtb_p.write_bytes(orig_dtb)
+        (ci_dir / "dtb.img").write_bytes(ci_dtb)
+
+        lines = [f"frankel_stable={ci_stable}"]
+        if official_img_sha == "AUTO":
+            lines.append(f"official_image_lz4_sha256={hashlib.sha256(orig_k_bytes).hexdigest()}")
+        elif official_img_sha is not None:
+            lines.append(f"official_image_lz4_sha256={official_img_sha}")
+        (ci_dir / "BUILD_INFO.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return orig_k, orig_dtbo_p, orig_dtb_p, ci_dir
+
+    def test_passes_when_release_official_image_dtbo_dtb_all_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_k, orig_dtbo, orig_dtb, ci_dir = self._build_fixture(Path(tmp))
+            res = verify_phase2_parity.verify_parity(
+                orig_kernel=orig_k,
+                orig_dtbo=orig_dtbo,
+                orig_dtb=orig_dtb,
+                ci_dir=ci_dir,
+                ota_ver="2026120600",
+                allow_userland_reuse=False,
+                decompress_fn=_raw_reader,
+            )
+            self.assertEqual(res["orig_rel"], "6.18.66-android17-6-g2938dcca8d10-muzel-4k")
+            self.assertTrue(res["official_image_verified"])
+
+    def test_real_lz4_roundtrip_when_lz4_available(self):
+        if not shutil.which("lz4"):
+            self.skipTest("lz4 binary not installed in this environment")
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_k, orig_dtbo, orig_dtb, ci_dir = self._build_fixture(Path(tmp), use_real_lz4=True)
+            res = verify_phase2_parity.verify_parity(
+                orig_kernel=orig_k,
+                orig_dtbo=orig_dtbo,
+                orig_dtb=orig_dtb,
+                ci_dir=ci_dir,
+                ota_ver="2026120600",
+                allow_userland_reuse=False,
+            )
+            self.assertTrue(res["official_image_verified"])
+
+    def test_catches_vendor_module_only_update_when_release_dtbo_dtb_identical(self):
+        # Simulates 2026113000 vs 2026120400: identical kernel_release, dtbo, dtb,
+        # but different upstream prebuilt Image.lz4!
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_k, orig_dtbo, orig_dtb, ci_dir = self._build_fixture(
+                Path(tmp),
+                official_img_sha="0" * 64,
+                ci_stable="2026113000",
+            )
+            with self.assertRaises(RuntimeError) as ctx:
+                verify_phase2_parity.verify_parity(
+                    orig_kernel=orig_k,
+                    orig_dtbo=orig_dtbo,
+                    orig_dtb=orig_dtb,
+                    ci_dir=ci_dir,
+                    ota_ver="2026120400",
+                    allow_userland_reuse=True,
+                    decompress_fn=_raw_reader,
+                )
+            self.assertIn("official_image_lz4_sha256", str(ctx.exception))
+
+    def test_catches_dtb_drift_even_when_dtbo_identical(self):
+        # Simulates 2026120600 vs 2026121000: dtbo identical, dtb changed!
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_k, orig_dtbo, orig_dtb, ci_dir = self._build_fixture(
+                Path(tmp),
+                orig_dtb=b"DTB_NEW_2026121000",
+                ci_dtb=b"DTB_OLD_2026120600",
+            )
+            with self.assertRaises(RuntimeError) as ctx:
+                verify_phase2_parity.verify_parity(
+                    orig_kernel=orig_k,
+                    orig_dtbo=orig_dtbo,
+                    orig_dtb=orig_dtb,
+                    ci_dir=ci_dir,
+                    ota_ver="2026120600",
+                    allow_userland_reuse=False,
+                    decompress_fn=_raw_reader,
+                )
+            self.assertIn("dtb.img", str(ctx.exception))
+
+    def test_userland_reuse_fails_closed_without_official_image_sha256(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_k, orig_dtbo, orig_dtb, ci_dir = self._build_fixture(
+                Path(tmp),
+                official_img_sha=None,
+                ci_stable="2026113000",
+            )
+            with self.assertRaises(RuntimeError) as ctx:
+                verify_phase2_parity.verify_parity(
+                    orig_kernel=orig_k,
+                    orig_dtbo=orig_dtbo,
+                    orig_dtb=orig_dtb,
+                    ci_dir=ci_dir,
+                    ota_ver="2026120400",
+                    allow_userland_reuse=True,
+                    decompress_fn=_raw_reader,
+                )
+            self.assertIn("official_image_lz4_sha256", str(ctx.exception))
+
+    def test_exact_version_allows_legacy_build_info_without_official_image_sha256(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_k, orig_dtbo, orig_dtb, ci_dir = self._build_fixture(
+                Path(tmp),
+                official_img_sha=None,
+                ci_stable="2026113000",
+            )
+            res = verify_phase2_parity.verify_parity(
+                orig_kernel=orig_k,
+                orig_dtbo=orig_dtbo,
+                orig_dtb=orig_dtb,
+                ci_dir=ci_dir,
+                ota_ver="2026113000",
+                allow_userland_reuse=False,
+                decompress_fn=_raw_reader,
+            )
+            self.assertFalse(res["official_image_verified"])
+
+    def test_fails_closed_when_frankel_stable_and_official_image_both_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_k, orig_dtbo, orig_dtb, ci_dir = self._build_fixture(
+                Path(tmp),
+                official_img_sha=None,
+                ci_stable="unknown",
+            )
+            with self.assertRaises(RuntimeError) as ctx:
+                verify_phase2_parity.verify_parity(
+                    orig_kernel=orig_k,
+                    orig_dtbo=orig_dtbo,
+                    orig_dtb=orig_dtb,
+                    ci_dir=ci_dir,
+                    ota_ver="2026120400",
+                    allow_userland_reuse=False,
+                    decompress_fn=_raw_reader,
+                )
+            self.assertIn("official_image_lz4_sha256", str(ctx.exception))
+
+    def test_fails_closed_on_cross_version_when_allow_reuse_is_false(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_k, orig_dtbo, orig_dtb, ci_dir = self._build_fixture(
+                Path(tmp),
+                official_img_sha="AUTO",
+                ci_stable="2026120600",
+            )
+            with self.assertRaises(RuntimeError) as ctx:
+                verify_phase2_parity.verify_parity(
+                    orig_kernel=orig_k,
+                    orig_dtbo=orig_dtbo,
+                    orig_dtb=orig_dtb,
+                    ci_dir=ci_dir,
+                    ota_ver="2026120800",
+                    allow_userland_reuse=False,
+                    decompress_fn=_raw_reader,
+                )
+            self.assertIn("allow-userland-only-reuse", str(ctx.exception))
+
+    def test_missing_orig_dtb_raises_runtime_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_k, orig_dtbo, orig_dtb, ci_dir = self._build_fixture(Path(tmp))
+            orig_dtb.unlink()
+            with self.assertRaises(RuntimeError) as ctx:
+                verify_phase2_parity.verify_parity(
+                    orig_kernel=orig_k,
+                    orig_dtbo=orig_dtbo,
+                    orig_dtb=orig_dtb,
+                    ci_dir=ci_dir,
+                    ota_ver="2026120600",
+                    allow_userland_reuse=False,
+                    decompress_fn=_raw_reader,
+                )
+            self.assertIn("Missing required file", str(ctx.exception))
 
 
 if __name__ == "__main__":
