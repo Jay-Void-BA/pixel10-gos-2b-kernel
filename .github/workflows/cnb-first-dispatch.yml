@@ -12,9 +12,16 @@ name: CNB-first Dispatch (Pixel 10 muzel kernel)
 # 人工门控双保险：只有 vars.CNB_TRIGGER_ENABLED == 'true' 且配置了 secrets.CNB_TOKEN 时，
 # 脚本才会调用远程 CNB OpenAPI；否则安全回退 Tier 3（executed_on=fallback_github）。
 #
-# 仅使用 workflow_dispatch，避免与现有 ci-lint.yml（push / pull_request）
-# 和 build-muzel-ksu.yml（schedule / workflow_dispatch）双跑冲突。
+# 触发策略（CNB 优先）：push / pull_request / workflow_dispatch 统一收敛到本工作流，
+# 先尝试 CNB（Tier 1/2），额度不足、门控关闭或 ref 同步失败时回退 GitHub（Tier 3）。
+#   - push / pull_request 一律等价于 lint-arm64，不在 GitHub 上重复消耗内核构建额度；
+#   - kernel-x86 只能通过人工 workflow_dispatch 触发。
 on:
+  push:
+    # 只匹配分支引用（含 main 与所有分支）；tag push 不会被 '**' 分支过滤器命中，
+    # 避免把 tag 名当成 TARGET_BRANCH 推到 CNB。
+    branches: ['**']
+  pull_request:
   workflow_dispatch:
     inputs:
       mode:
@@ -55,12 +62,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: cnb-first-dispatch-${{ inputs.mode }}
+  # 三类事件共用同一套命名规则；push / pull_request 没有 inputs，回落到 lint-arm64。
+  group: cnb-first-dispatch-${{ github.event_name }}-${{ github.ref }}-${{ inputs.mode || 'lint-arm64' }}
   cancel-in-progress: false
 
 jobs:
   cnb-dispatch:
-    name: CNB dispatch (${{ inputs.mode }})
+    name: CNB dispatch (${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'lint-arm64' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     permissions:
@@ -70,16 +78,104 @@ jobs:
       cnb_sn: ${{ steps.dispatch.outputs.cnb_sn }}
       cnb_status: ${{ steps.dispatch.outputs.cnb_status }}
       fallback_reason: ${{ steps.dispatch.outputs.fallback_reason }}
+      effective_mode: ${{ steps.events.outputs.effective_mode }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # 同仓库 PR 用 head.sha 而不是 merge commit，保证推送到 CNB 的提交与
+          # CNB_TARGET_SHA 完全一致；fork PR 退回 github.sha（由下方 sync 步骤跳过）。
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Sync target ref to CNB (-o ci.skip)
+        id: cnb_sync
+        # 只在总开关打开且非 fork PR 时同步。secrets 上下文在 if: 中不可用，
+        # 因此 Token 是否为空放到脚本内判断（为空同样输出 sync_ok=false）。
+        if: ${{ vars.CNB_TRIGGER_ENABLED == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_REMOTE_URL: https://cnb.cool/sladjkhfjklashfas/pixel10-gos-2b-kernel.git
+          TARGET_BRANCH: ${{ github.event.pull_request.head.ref || github.ref_name }}
+          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          TARGET_REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+
+          sync_failed() {
+            # 任何一步失败都只降级、不中断 job：下一阶段会用 sync_ok=false 强制关闭
+            # CNB 触发，保证绝不会对 CNB 上的陈旧提交启动构建。
+            echo "::warning title=CNB ref sync failed::$1"
+            echo "sync_ok=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          if [ -z "${CNB_TOKEN:-}" ]; then
+            sync_failed "secrets.CNB_TOKEN 未配置"
+          fi
+          if [ -z "${TARGET_BRANCH:-}" ] || [ -z "${TARGET_SHA:-}" ]; then
+            sync_failed "TARGET_BRANCH/TARGET_SHA 为空"
+          fi
+          # 只有分支引用能映射成 refs/heads/*：workflow_dispatch 可以在 tag 上运行，
+          # 必须拒绝把 tag 名当成分支强推到 CNB（PR 的 ref 恒为分支，不做额外判断）。
+          if [ "${GITHUB_EVENT_NAME:-}" != "pull_request" ] && [ "${TARGET_REF_TYPE:-}" != "branch" ]; then
+            sync_failed "非分支引用（ref_type=${TARGET_REF_TYPE:-unknown}），拒绝把 tag 当分支推送"
+          fi
+
+          # 先确认本地提交就是本次事件的目标提交，再推送，避免用错提交覆盖 CNB 分支。
+          if ! head_sha="$(git rev-parse HEAD)"; then
+            sync_failed "无法解析本地 HEAD"
+          fi
+          if [ "$head_sha" != "$TARGET_SHA" ]; then
+            sync_failed "本地 HEAD (${head_sha}) 与目标 SHA (${TARGET_SHA}) 不一致"
+          fi
+
+          if ! work_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/cnb-ref-sync.XXXXXX")"; then
+            sync_failed "无法创建临时目录（RUNNER_TEMP=${RUNNER_TEMP:-/tmp}）"
+          fi
+          askpass="${work_dir}/git-askpass.sh"
+          # Token 仅存在于环境变量：askpass 脚本本身不含密钥，目录 700、退出即删。
+          trap 'rm -rf "$work_dir"' EXIT
+          umask 077
+
+          if ! cat >"$askpass" <<'SH'
+          #!/usr/bin/env bash
+          case "${1:-}" in
+            *sername*) printf '%s\n' "cnb" ;;
+            *) printf '%s\n' "${CNB_TOKEN:?CNB_TOKEN is not set}" ;;
+          esac
+          SH
+          then
+            sync_failed "无法写入 GIT_ASKPASS 临时文件"
+          fi
+          if ! chmod 700 "$askpass"; then
+            sync_failed "无法把 GIT_ASKPASS 权限设置为 700"
+          fi
+
+          export GIT_ASKPASS="$askpass"
+          export GIT_TERMINAL_PROMPT=0
+
+          echo "[cnb-sync] force-push ${TARGET_BRANCH} (${head_sha} -> refs/heads/${TARGET_BRANCH}, -o ci.skip)"
+          if ! timeout 180s git push --force -o ci.skip "$CNB_REMOTE_URL" "HEAD:refs/heads/${TARGET_BRANCH}"; then
+            sync_failed "git push 失败或超过 180s（branch=${TARGET_BRANCH}）"
+          fi
+
+          remote_sha=""
+          if ! remote_sha="$(timeout 60s git ls-remote "$CNB_REMOTE_URL" "refs/heads/${TARGET_BRANCH}" | awk 'NR == 1 {print $1}')"; then
+            sync_failed "git ls-remote 校验失败"
+          fi
+          if [ "$remote_sha" != "$head_sha" ]; then
+            sync_failed "git ls-remote SHA 不一致（expected=${head_sha}, actual=${remote_sha:-<empty>}）"
+          fi
+
+          echo "::notice title=CNB ref synced::${TARGET_BRANCH}@${head_sha}（-o ci.skip）"
+          echo "sync_ok=true" >> "$GITHUB_OUTPUT"
 
       - name: Map mode to CNB events
         id: events
         env:
-          MODE: ${{ inputs.mode }}
+          MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'lint-arm64' }}
         run: |
           set -euo pipefail
           # .cnb.yml 每个 Pipeline 只有 2 个业务 stage：
@@ -99,11 +195,12 @@ jobs:
               ;;
           esac
           echo "expected_stages=2" >> "$GITHUB_OUTPUT"
+          echo "effective_mode=${MODE}" >> "$GITHUB_OUTPUT"
 
       - name: Build CNB extra env JSON (kernel-x86 only)
         id: extra_env
         env:
-          MODE: ${{ inputs.mode }}
+          MODE: ${{ steps.events.outputs.effective_mode }}
           INPUT_KERNEL_TAG: ${{ inputs.kernel_pixel_tag }}
           INPUT_KERNEL_SHA: ${{ inputs.kernel_pixel_sha }}
           INPUT_KSU_SHA: ${{ inputs.ksu_sha }}
@@ -140,12 +237,14 @@ jobs:
         id: dispatch
         env:
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
-          CNB_TRIGGER_ENABLED: ${{ vars.CNB_TRIGGER_ENABLED || 'false' }}
+          # sync_ok=false（CNB 上的目标 ref 不是本次提交）时必须强制关闭 CNB 触发，
+          # 否则会对陈旧提交启动构建；关闭后脚本安全回退 Tier 3。
+          CNB_TRIGGER_ENABLED: ${{ steps.cnb_sync.outputs.sync_ok == 'false' && 'false' || vars.CNB_TRIGGER_ENABLED || 'false' }}
           CNB_REPO: sladjkhfjklashfas/pixel10-gos-2b-kernel
           CNB_DEVPOOL_EVENT: ${{ steps.events.outputs.devpool_event }}
           CNB_CIPOOL_EVENT: ${{ steps.events.outputs.cipool_event }}
-          CNB_TARGET_BRANCH: ${{ github.ref_name }}
-          CNB_TARGET_SHA: ${{ github.sha }}
+          CNB_TARGET_BRANCH: ${{ github.event.pull_request.head.ref || github.ref_name }}
+          CNB_TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           CNB_EXPECTED_STAGES: ${{ steps.events.outputs.expected_stages }}
           CNB_EXTRA_ENV_JSON: ${{ steps.extra_env.outputs.extra_env }}
         run: bash .github/scripts/cnb-dispatch.sh
@@ -157,128 +256,13 @@ jobs:
   fallback-lint-github:
     name: Fallback lint + unit tests (GitHub Actions)
     needs: cnb-dispatch
-    if: ${{ inputs.mode == 'lint-arm64' && needs.cnb-dispatch.outputs.executed_on == 'fallback_github' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Report fallback reason
-        env:
-          EXECUTED_ON: ${{ needs.cnb-dispatch.outputs.executed_on }}
-          FALLBACK_REASON: ${{ needs.cnb-dispatch.outputs.fallback_reason }}
-        run: |
-          set -euo pipefail
-          {
-            echo "### Tier 3 fallback：CNB 未执行，已回退 GitHub Actions"
-            echo ""
-            echo "- executed_on: ${EXECUTED_ON:-unknown}"
-            echo "- fallback_reason: ${FALLBACK_REASON:-unknown}"
-            echo "- mode: lint-arm64"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Shell syntax and shellcheck audit
-        run: |
-          set -euo pipefail
-          if ! command -v shellcheck >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
-          fi
-          found=0
-          for f in scripts/*.sh .github/scripts/*.sh; do
-            [ -f "$f" ] || continue
-            echo "Checking ${f}..."
-            bash -n "${f}"
-            shellcheck -x "${f}"
-            found=$((found + 1))
-          done
-          if [ "$found" -eq 0 ]; then
-            echo "ERROR: 未找到任何 shell 脚本" >&2
-            exit 1
-          fi
-
-      - name: Python compile check and unit tests
-        run: |
-          set -euo pipefail
-          python3 -m py_compile scripts/*.py tests/*.py
-          python3 -m unittest discover -s tests -v
-
-      - name: Verify all GitHub Actions are pinned to 40-char Commit SHAs
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import glob, re, sys
-
-          pin_re = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
-          sha_re = re.compile(r"@[0-9a-f]{40}$")
-          bad = []
-          count = 0
-          for wf in sorted(set(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml"))):
-              for lineno, line in enumerate(open(wf, encoding="utf-8"), 1):
-                  m = pin_re.match(line)
-                  if not m:
-                      continue
-                  target = m.group(1)
-                  if target.startswith("./"):
-                      continue
-                  count += 1
-                  if not sha_re.search(target):
-                      bad.append(f"{wf}:{lineno}: {target}")
-          if bad:
-              print("ERROR: Unpinned GitHub Action reference(s):", file=sys.stderr)
-              for b in bad:
-                  print(" ", b, file=sys.stderr)
-              raise SystemExit(1)
-          print(f"[OK] All {count} GitHub Action reference(s) pinned to 40-char Commit SHAs")
-          PY
-
-      - name: Verify GrapheneOS official SSH allowed_signers keys and SHA-256
-        run: |
-          set -euo pipefail
-          python3 scripts/check_allowed_signers.py keys/grapheneos_allowed_signers
-
-      - name: Public repository zero-secret & zero-PII hygiene guard
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import os, re, sys
-
-          forbidden_ext = (".pem", ".key", ".pk8", ".p12", ".jks", ".keystore")
-          forbidden_patterns = [
-              (re.compile(r"BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY"), "private key block"),
-              (re.compile(r"/Users/[A-Za-z0-9._-]+/"), "local macOS user path"),
-              (re.compile(r"/home/(?!runner\b)[A-Za-z0-9._-]+/"), "local Linux user path"),
-          ]
-          bad = []
-          for root, dirs, files in os.walk("."):
-              if ".git" in dirs:
-                  dirs.remove(".git")
-              for fn in sorted(files):
-                  path = os.path.join(root, fn)
-                  if fn.endswith(forbidden_ext):
-                      bad.append(f"{path}: forbidden secret extension")
-                      continue
-                  try:
-                      txt = open(path, "r", encoding="utf-8", errors="ignore").read()
-                  except OSError:
-                      continue
-                  for rx, label in forbidden_patterns:
-                      if rx.search(txt):
-                          bad.append(f"{path}: matched {label}")
-          if bad:
-              print("ERROR: Secret or PII hygiene violation detected:", file=sys.stderr)
-              for item in bad:
-                  print(" ", item, file=sys.stderr)
-              raise SystemExit(1)
-          print("[OK] Zero private key files or personal local paths detected in repository")
-          PY
+    if: ${{ needs.cnb-dispatch.outputs.effective_mode == 'lint-arm64' && needs.cnb-dispatch.outputs.executed_on == 'fallback_github' }}
+    uses: ./.github/workflows/ci-lint.yml
 
   fallback-kernel-github:
     name: Fallback muzel 6.18 + KernelSU LKM (GitHub Actions)
     needs: cnb-dispatch
-    if: ${{ inputs.mode == 'kernel-x86' && needs.cnb-dispatch.outputs.executed_on == 'fallback_github' }}
+    if: ${{ needs.cnb-dispatch.outputs.effective_mode == 'kernel-x86' && needs.cnb-dispatch.outputs.executed_on == 'fallback_github' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:

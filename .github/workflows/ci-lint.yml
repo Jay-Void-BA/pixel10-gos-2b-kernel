@@ -1,9 +1,10 @@
 name: CI Lint, Unit Tests & Supply-Chain Guard
 
+# 触发策略：lint 只保留两条路径，避免每次 push 在 CNB 与 GitHub Actions 双跑。
+#   1) workflow_call     —— 作为 Tier 3 兜底被 cnb-first-dispatch.yml 复用（单一事实来源）；
+#   2) workflow_dispatch —— 人工手动执行。
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -33,11 +34,19 @@ jobs:
           if ! command -v shellcheck >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
           fi
-          for f in scripts/*.sh; do
+          found=0
+          # .github/scripts/*.sh 承载 CNB 调度/额度降级逻辑，必须与 scripts/*.sh 同等校验。
+          for f in scripts/*.sh .github/scripts/*.sh; do
+            [ -f "$f" ] || continue
             echo "Checking ${f}..."
             bash -n "${f}"
             shellcheck -x "${f}"
+            found=$((found + 1))
           done
+          if [ "$found" -eq 0 ]; then
+            echo "ERROR: 未找到任何 shell 脚本" >&2
+            exit 1
+          fi
 
       - name: Python compile check and unit tests
         run: |
@@ -113,4 +122,90 @@ jobs:
                   print(" ", item, file=sys.stderr)
               raise SystemExit(1)
           print("[OK] Zero private key files or personal local paths detected in repository")
+          PY
+
+      - name: Compile-check embedded Python heredocs and reject stray dollar-brace f-strings
+        run: |
+          set -euo pipefail
+          # .cnb.yml 与全部 workflow 中的 <<'PY' 片段必须能编译；f-string 里的 ${...}
+          # 会被 Python 当成字面 $ + 表达式，属于静默输出污染，必须 fail-closed。
+          python3 - <<'PY'
+          import ast, glob, os, sys
+
+          MARKER = "<<'PY'"
+          root = sys.argv[1] if len(sys.argv) > 1 else "."
+
+          targets = sorted(
+              set(glob.glob(os.path.join(root, ".github/workflows/*.yml")))
+              | set(glob.glob(os.path.join(root, ".github/workflows/*.yaml")))
+              | {os.path.join(root, ".cnb.yml")}
+          )
+
+          bad = []
+          checked = 0
+          for wf in targets:
+              try:
+                  with open(wf, encoding="utf-8") as handle:
+                      lines = handle.read().splitlines()
+              except OSError as exc:
+                  bad.append((wf, 0, "cannot read: %s" % exc))
+                  continue
+              for index, line in enumerate(lines):
+                  if line.lstrip().startswith("#") or not line.rstrip().endswith(MARKER):
+                      continue
+                  body = []
+                  term_indent = None
+                  for follow in lines[index + 1:]:
+                      if follow.strip() == "PY":
+                          term_indent = len(follow) - len(follow.lstrip())
+                          break
+                      body.append(follow)
+                  else:
+                      bad.append((wf, index + 1, "unterminated python heredoc"))
+                      continue
+                  checked += 1
+                  # 引号定界符的 "PY" 运行期必须位于第 0 列，故其 YAML 缩进即块标量缩进；
+                  # 按该缩进剥离后，残留的额外缩进会照常触发 IndentationError，不会被抹平。
+                  inner = [len(follow) - len(follow.lstrip()) for follow in body if follow.strip()]
+                  cut = min(term_indent, min(inner) if inner else term_indent)
+                  source = "\n".join(follow[cut:] if follow.strip() else "" for follow in body) + "\n"
+                  try:
+                      tree = ast.parse(source, filename="%s:%d" % (wf, index + 1))
+                  except SyntaxError as exc:
+                      bad.append((wf, index + 1, "python heredoc syntax error: %s" % exc))
+                      continue
+                  # f"...${expr}..." 会渲染成字面的 $ + 表达式值，属于把 shell 写法误搬进 f-string：
+                  # JoinedStr 中某个 FormattedValue 前面紧邻的字符串常量若以 "$" 结尾即命中。
+                  first_body_line = index + 2
+                  for node in ast.walk(tree):
+                      if not isinstance(node, ast.JoinedStr):
+                          continue
+                      for position, value in enumerate(node.values):
+                          if not isinstance(value, ast.FormattedValue) or position == 0:
+                              continue
+                          previous = node.values[position - 1]
+                          if (
+                              isinstance(previous, ast.Constant)
+                              and isinstance(previous.value, str)
+                              and previous.value.endswith("$")
+                          ):
+                              bad.append(
+                                  (
+                                      wf,
+                                      first_body_line + value.lineno - 1,
+                                      "shell-style dollar-brace inside a Python f-string",
+                                  )
+                              )
+                              break
+
+          if bad:
+              bad.sort()
+              print("ERROR: CI config python heredoc check failed:", file=sys.stderr)
+              for wf, lineno, message in bad:
+                  print(" %s: %s" % ("%s:%d" % (wf, lineno) if lineno else wf, message), file=sys.stderr)
+              raise SystemExit(1)
+          if checked == 0:
+              print("ERROR: no embedded python heredoc found; wrong working directory?", file=sys.stderr)
+              raise SystemExit(1)
+          print("[OK] %d embedded python heredoc(s) compile cleanly (no stray $ before { in f-strings)" % checked)
           PY

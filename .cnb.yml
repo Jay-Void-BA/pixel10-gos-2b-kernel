@@ -48,6 +48,17 @@
             echo "== 1. 安装 shellcheck / python3 / git / ssh-keygen =="
             if ! command -v shellcheck >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1 || ! command -v ssh-keygen >/dev/null 2>&1 || ! command -v lz4 >/dev/null 2>&1; then
               apt-get update
+              if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+                (
+                  cd /tmp/build/tmp
+                  rm -f tzdata_*.deb
+                  apt-get download tzdata
+                  dpkg --unpack tzdata_*.deb
+                  rm -f tzdata_*.deb
+                  printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                  dpkg --configure tzdata
+                )
+              fi
               apt-get install -y --no-install-recommends shellcheck python3 git openssh-client lz4 ca-certificates
             fi
 
@@ -87,13 +98,13 @@
                         continue
                     count += 1
                     if not sha_re.search(target):
-                        bad.append(f"${wf}:${lineno}: ${target}")
+                        bad.append(f"{wf}:{lineno}: {target}")
             if bad:
                 print("ERROR: Unpinned GitHub Action reference(s):", file=sys.stderr)
                 for b in bad:
                     print(" ", b, file=sys.stderr)
                 raise SystemExit(1)
-            print(f"[OK] All ${count} GitHub Action reference(s) pinned to 40-char Commit SHAs")
+            print(f"[OK] All {count} GitHub Action reference(s) pinned to 40-char Commit SHAs")
             PY
 
             echo "== 5. GrapheneOS 官方 SSH allowed_signers 与 SHA-256 =="
@@ -116,7 +127,7 @@
                 for fn in sorted(files):
                     path = os.path.join(root, fn)
                     if fn.endswith(forbidden_ext):
-                        bad.append(f"${path}: forbidden secret extension")
+                        bad.append(f"{path}: forbidden secret extension")
                         continue
                     try:
                         txt = open(path, "r", encoding="utf-8", errors="ignore").read()
@@ -124,13 +135,95 @@
                         continue
                     for rx, label in forbidden_patterns:
                         if rx.search(txt):
-                            bad.append(f"${path}: matched ${label}")
+                            bad.append(f"{path}: matched {label}")
             if bad:
                 print("ERROR: Secret or PII hygiene violation detected:", file=sys.stderr)
                 for item in bad:
                     print(" ", item, file=sys.stderr)
                 raise SystemExit(1)
             print("[OK] Zero private key files or personal local paths detected in repository")
+            PY
+
+            echo "== 7. Python heredoc 语法与 f-string 误插值检查 =="
+            python3 - <<'PY'
+            import ast, glob, os, sys
+
+            MARKER = "<<'PY'"
+            root = sys.argv[1] if len(sys.argv) > 1 else "."
+
+            targets = sorted(
+                set(glob.glob(os.path.join(root, ".github/workflows/*.yml")))
+                | set(glob.glob(os.path.join(root, ".github/workflows/*.yaml")))
+                | {os.path.join(root, ".cnb.yml")}
+            )
+
+            bad = []
+            checked = 0
+            for wf in targets:
+                try:
+                    with open(wf, encoding="utf-8") as handle:
+                        lines = handle.read().splitlines()
+                except OSError as exc:
+                    bad.append((wf, 0, "cannot read: %s" % exc))
+                    continue
+                for index, line in enumerate(lines):
+                    if line.lstrip().startswith("#") or not line.rstrip().endswith(MARKER):
+                        continue
+                    body = []
+                    term_indent = None
+                    for follow in lines[index + 1:]:
+                        if follow.strip() == "PY":
+                            term_indent = len(follow) - len(follow.lstrip())
+                            break
+                        body.append(follow)
+                    else:
+                        bad.append((wf, index + 1, "unterminated python heredoc"))
+                        continue
+                    checked += 1
+                    # 引号定界符的 "PY" 运行期必须位于第 0 列，故其 YAML 缩进即块标量缩进；
+                    # 按该缩进剥离后，残留的额外缩进会照常触发 IndentationError，不会被抹平。
+                    inner = [len(follow) - len(follow.lstrip()) for follow in body if follow.strip()]
+                    cut = min(term_indent, min(inner) if inner else term_indent)
+                    source = "\n".join(follow[cut:] if follow.strip() else "" for follow in body) + "\n"
+                    try:
+                        tree = ast.parse(source, filename="%s:%d" % (wf, index + 1))
+                    except SyntaxError as exc:
+                        bad.append((wf, index + 1, "python heredoc syntax error: %s" % exc))
+                        continue
+                    # f"...${expr}..." 会渲染成字面的 $ + 表达式值，属于把 shell 写法误搬进 f-string：
+                    # JoinedStr 中某个 FormattedValue 前面紧邻的字符串常量若以 "$" 结尾即命中。
+                    first_body_line = index + 2
+                    for node in ast.walk(tree):
+                        if not isinstance(node, ast.JoinedStr):
+                            continue
+                        for position, value in enumerate(node.values):
+                            if not isinstance(value, ast.FormattedValue) or position == 0:
+                                continue
+                            previous = node.values[position - 1]
+                            if (
+                                isinstance(previous, ast.Constant)
+                                and isinstance(previous.value, str)
+                                and previous.value.endswith("$")
+                            ):
+                                bad.append(
+                                    (
+                                        wf,
+                                        first_body_line + value.lineno - 1,
+                                        "shell-style dollar-brace inside a Python f-string",
+                                    )
+                                )
+                                break
+
+            if bad:
+                bad.sort()
+                print("ERROR: CI config python heredoc check failed:", file=sys.stderr)
+                for wf, lineno, message in bad:
+                    print(" %s: %s" % ("%s:%d" % (wf, lineno) if lineno else wf, message), file=sys.stderr)
+                raise SystemExit(1)
+            if checked == 0:
+                print("ERROR: no embedded python heredoc found; wrong working directory?", file=sys.stderr)
+                raise SystemExit(1)
+            print("[OK] %d embedded python heredoc(s) compile cleanly (no stray $ before { in f-strings)" % checked)
             PY
 
             echo "stage-build-and-verify 完成"
@@ -176,6 +269,17 @@
             echo "== 1. 安装 shellcheck / python3 / git / ssh-keygen =="
             if ! command -v shellcheck >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1 || ! command -v ssh-keygen >/dev/null 2>&1 || ! command -v lz4 >/dev/null 2>&1; then
               apt-get update
+              if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+                (
+                  cd /tmp/build/tmp
+                  rm -f tzdata_*.deb
+                  apt-get download tzdata
+                  dpkg --unpack tzdata_*.deb
+                  rm -f tzdata_*.deb
+                  printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                  dpkg --configure tzdata
+                )
+              fi
               apt-get install -y --no-install-recommends shellcheck python3 git openssh-client lz4 ca-certificates
             fi
 
@@ -215,13 +319,13 @@
                         continue
                     count += 1
                     if not sha_re.search(target):
-                        bad.append(f"${wf}:${lineno}: ${target}")
+                        bad.append(f"{wf}:{lineno}: {target}")
             if bad:
                 print("ERROR: Unpinned GitHub Action reference(s):", file=sys.stderr)
                 for b in bad:
                     print(" ", b, file=sys.stderr)
                 raise SystemExit(1)
-            print(f"[OK] All ${count} GitHub Action reference(s) pinned to 40-char Commit SHAs")
+            print(f"[OK] All {count} GitHub Action reference(s) pinned to 40-char Commit SHAs")
             PY
 
             echo "== 5. GrapheneOS 官方 SSH allowed_signers 与 SHA-256 =="
@@ -244,7 +348,7 @@
                 for fn in sorted(files):
                     path = os.path.join(root, fn)
                     if fn.endswith(forbidden_ext):
-                        bad.append(f"${path}: forbidden secret extension")
+                        bad.append(f"{path}: forbidden secret extension")
                         continue
                     try:
                         txt = open(path, "r", encoding="utf-8", errors="ignore").read()
@@ -252,13 +356,95 @@
                         continue
                     for rx, label in forbidden_patterns:
                         if rx.search(txt):
-                            bad.append(f"${path}: matched ${label}")
+                            bad.append(f"{path}: matched {label}")
             if bad:
                 print("ERROR: Secret or PII hygiene violation detected:", file=sys.stderr)
                 for item in bad:
                     print(" ", item, file=sys.stderr)
                 raise SystemExit(1)
             print("[OK] Zero private key files or personal local paths detected in repository")
+            PY
+
+            echo "== 7. Python heredoc 语法与 f-string 误插值检查 =="
+            python3 - <<'PY'
+            import ast, glob, os, sys
+
+            MARKER = "<<'PY'"
+            root = sys.argv[1] if len(sys.argv) > 1 else "."
+
+            targets = sorted(
+                set(glob.glob(os.path.join(root, ".github/workflows/*.yml")))
+                | set(glob.glob(os.path.join(root, ".github/workflows/*.yaml")))
+                | {os.path.join(root, ".cnb.yml")}
+            )
+
+            bad = []
+            checked = 0
+            for wf in targets:
+                try:
+                    with open(wf, encoding="utf-8") as handle:
+                        lines = handle.read().splitlines()
+                except OSError as exc:
+                    bad.append((wf, 0, "cannot read: %s" % exc))
+                    continue
+                for index, line in enumerate(lines):
+                    if line.lstrip().startswith("#") or not line.rstrip().endswith(MARKER):
+                        continue
+                    body = []
+                    term_indent = None
+                    for follow in lines[index + 1:]:
+                        if follow.strip() == "PY":
+                            term_indent = len(follow) - len(follow.lstrip())
+                            break
+                        body.append(follow)
+                    else:
+                        bad.append((wf, index + 1, "unterminated python heredoc"))
+                        continue
+                    checked += 1
+                    # 引号定界符的 "PY" 运行期必须位于第 0 列，故其 YAML 缩进即块标量缩进；
+                    # 按该缩进剥离后，残留的额外缩进会照常触发 IndentationError，不会被抹平。
+                    inner = [len(follow) - len(follow.lstrip()) for follow in body if follow.strip()]
+                    cut = min(term_indent, min(inner) if inner else term_indent)
+                    source = "\n".join(follow[cut:] if follow.strip() else "" for follow in body) + "\n"
+                    try:
+                        tree = ast.parse(source, filename="%s:%d" % (wf, index + 1))
+                    except SyntaxError as exc:
+                        bad.append((wf, index + 1, "python heredoc syntax error: %s" % exc))
+                        continue
+                    # f"...${expr}..." 会渲染成字面的 $ + 表达式值，属于把 shell 写法误搬进 f-string：
+                    # JoinedStr 中某个 FormattedValue 前面紧邻的字符串常量若以 "$" 结尾即命中。
+                    first_body_line = index + 2
+                    for node in ast.walk(tree):
+                        if not isinstance(node, ast.JoinedStr):
+                            continue
+                        for position, value in enumerate(node.values):
+                            if not isinstance(value, ast.FormattedValue) or position == 0:
+                                continue
+                            previous = node.values[position - 1]
+                            if (
+                                isinstance(previous, ast.Constant)
+                                and isinstance(previous.value, str)
+                                and previous.value.endswith("$")
+                            ):
+                                bad.append(
+                                    (
+                                        wf,
+                                        first_body_line + value.lineno - 1,
+                                        "shell-style dollar-brace inside a Python f-string",
+                                    )
+                                )
+                                break
+
+            if bad:
+                bad.sort()
+                print("ERROR: CI config python heredoc check failed:", file=sys.stderr)
+                for wf, lineno, message in bad:
+                    print(" %s: %s" % ("%s:%d" % (wf, lineno) if lineno else wf, message), file=sys.stderr)
+                raise SystemExit(1)
+            if checked == 0:
+                print("ERROR: no embedded python heredoc found; wrong working directory?", file=sys.stderr)
+                raise SystemExit(1)
+            print("[OK] %d embedded python heredoc(s) compile cleanly (no stray $ before { in f-strings)" % checked)
             PY
 
             echo "stage-build-and-verify 完成"
@@ -335,6 +521,17 @@
 
             echo "== 1. 安装构建主机工具 =="
             apt-get update
+            if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+              (
+                cd /tmp/build/tmp
+                rm -f tzdata_*.deb
+                apt-get download tzdata
+                dpkg --unpack tzdata_*.deb
+                rm -f tzdata_*.deb
+                printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                dpkg --configure tzdata
+              )
+            fi
             apt-get install -y --no-install-recommends \
               repo rsync lz4 zstd cpio kmod openssl binutils android-sdk-libsparse-utils \
               bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
@@ -466,7 +663,7 @@
             with open(path, "rb") as fh:
                 magic = fh.read(4)
                 if magic != b"\x02\x21\x4c\x18":
-                    raise SystemExit(f"ERROR: Unexpected LZ4 legacy magic in official Image.lz4: ${magic.hex()}")
+                    raise SystemExit(f"ERROR: Unexpected LZ4 legacy magic in official Image.lz4: {magic.hex()}")
                 h = hashlib.sha256(magic)
                 for chunk in iter(lambda: fh.read(1 << 20), b""):
                     h.update(chunk)
@@ -592,6 +789,17 @@
 
             echo "== 1. 安装构建主机工具 =="
             apt-get update
+            if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+              (
+                cd /tmp/build/tmp
+                rm -f tzdata_*.deb
+                apt-get download tzdata
+                dpkg --unpack tzdata_*.deb
+                rm -f tzdata_*.deb
+                printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                dpkg --configure tzdata
+              )
+            fi
             apt-get install -y --no-install-recommends \
               repo rsync lz4 zstd cpio kmod openssl binutils android-sdk-libsparse-utils \
               bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
@@ -723,7 +931,7 @@
             with open(path, "rb") as fh:
                 magic = fh.read(4)
                 if magic != b"\x02\x21\x4c\x18":
-                    raise SystemExit(f"ERROR: Unexpected LZ4 legacy magic in official Image.lz4: ${magic.hex()}")
+                    raise SystemExit(f"ERROR: Unexpected LZ4 legacy magic in official Image.lz4: {magic.hex()}")
                 h = hashlib.sha256(magic)
                 for chunk in iter(lambda: fh.read(1 << 20), b""):
                     h.update(chunk)
@@ -826,6 +1034,17 @@
             echo "== 1. 安装 shellcheck / python3 / git / ssh-keygen =="
             if ! command -v shellcheck >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1 || ! command -v ssh-keygen >/dev/null 2>&1 || ! command -v lz4 >/dev/null 2>&1; then
               apt-get update
+              if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+                (
+                  cd /tmp/build/tmp
+                  rm -f tzdata_*.deb
+                  apt-get download tzdata
+                  dpkg --unpack tzdata_*.deb
+                  rm -f tzdata_*.deb
+                  printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                  dpkg --configure tzdata
+                )
+              fi
               apt-get install -y --no-install-recommends shellcheck python3 git openssh-client lz4 ca-certificates
             fi
 
@@ -865,13 +1084,13 @@
                         continue
                     count += 1
                     if not sha_re.search(target):
-                        bad.append(f"${wf}:${lineno}: ${target}")
+                        bad.append(f"{wf}:{lineno}: {target}")
             if bad:
                 print("ERROR: Unpinned GitHub Action reference(s):", file=sys.stderr)
                 for b in bad:
                     print(" ", b, file=sys.stderr)
                 raise SystemExit(1)
-            print(f"[OK] All ${count} GitHub Action reference(s) pinned to 40-char Commit SHAs")
+            print(f"[OK] All {count} GitHub Action reference(s) pinned to 40-char Commit SHAs")
             PY
 
             echo "== 5. GrapheneOS 官方 SSH allowed_signers 与 SHA-256 =="
@@ -894,7 +1113,7 @@
                 for fn in sorted(files):
                     path = os.path.join(root, fn)
                     if fn.endswith(forbidden_ext):
-                        bad.append(f"${path}: forbidden secret extension")
+                        bad.append(f"{path}: forbidden secret extension")
                         continue
                     try:
                         txt = open(path, "r", encoding="utf-8", errors="ignore").read()
@@ -902,13 +1121,95 @@
                         continue
                     for rx, label in forbidden_patterns:
                         if rx.search(txt):
-                            bad.append(f"${path}: matched ${label}")
+                            bad.append(f"{path}: matched {label}")
             if bad:
                 print("ERROR: Secret or PII hygiene violation detected:", file=sys.stderr)
                 for item in bad:
                     print(" ", item, file=sys.stderr)
                 raise SystemExit(1)
             print("[OK] Zero private key files or personal local paths detected in repository")
+            PY
+
+            echo "== 7. Python heredoc 语法与 f-string 误插值检查 =="
+            python3 - <<'PY'
+            import ast, glob, os, sys
+
+            MARKER = "<<'PY'"
+            root = sys.argv[1] if len(sys.argv) > 1 else "."
+
+            targets = sorted(
+                set(glob.glob(os.path.join(root, ".github/workflows/*.yml")))
+                | set(glob.glob(os.path.join(root, ".github/workflows/*.yaml")))
+                | {os.path.join(root, ".cnb.yml")}
+            )
+
+            bad = []
+            checked = 0
+            for wf in targets:
+                try:
+                    with open(wf, encoding="utf-8") as handle:
+                        lines = handle.read().splitlines()
+                except OSError as exc:
+                    bad.append((wf, 0, "cannot read: %s" % exc))
+                    continue
+                for index, line in enumerate(lines):
+                    if line.lstrip().startswith("#") or not line.rstrip().endswith(MARKER):
+                        continue
+                    body = []
+                    term_indent = None
+                    for follow in lines[index + 1:]:
+                        if follow.strip() == "PY":
+                            term_indent = len(follow) - len(follow.lstrip())
+                            break
+                        body.append(follow)
+                    else:
+                        bad.append((wf, index + 1, "unterminated python heredoc"))
+                        continue
+                    checked += 1
+                    # 引号定界符的 "PY" 运行期必须位于第 0 列，故其 YAML 缩进即块标量缩进；
+                    # 按该缩进剥离后，残留的额外缩进会照常触发 IndentationError，不会被抹平。
+                    inner = [len(follow) - len(follow.lstrip()) for follow in body if follow.strip()]
+                    cut = min(term_indent, min(inner) if inner else term_indent)
+                    source = "\n".join(follow[cut:] if follow.strip() else "" for follow in body) + "\n"
+                    try:
+                        tree = ast.parse(source, filename="%s:%d" % (wf, index + 1))
+                    except SyntaxError as exc:
+                        bad.append((wf, index + 1, "python heredoc syntax error: %s" % exc))
+                        continue
+                    # f"...${expr}..." 会渲染成字面的 $ + 表达式值，属于把 shell 写法误搬进 f-string：
+                    # JoinedStr 中某个 FormattedValue 前面紧邻的字符串常量若以 "$" 结尾即命中。
+                    first_body_line = index + 2
+                    for node in ast.walk(tree):
+                        if not isinstance(node, ast.JoinedStr):
+                            continue
+                        for position, value in enumerate(node.values):
+                            if not isinstance(value, ast.FormattedValue) or position == 0:
+                                continue
+                            previous = node.values[position - 1]
+                            if (
+                                isinstance(previous, ast.Constant)
+                                and isinstance(previous.value, str)
+                                and previous.value.endswith("$")
+                            ):
+                                bad.append(
+                                    (
+                                        wf,
+                                        first_body_line + value.lineno - 1,
+                                        "shell-style dollar-brace inside a Python f-string",
+                                    )
+                                )
+                                break
+
+            if bad:
+                bad.sort()
+                print("ERROR: CI config python heredoc check failed:", file=sys.stderr)
+                for wf, lineno, message in bad:
+                    print(" %s: %s" % ("%s:%d" % (wf, lineno) if lineno else wf, message), file=sys.stderr)
+                raise SystemExit(1)
+            if checked == 0:
+                print("ERROR: no embedded python heredoc found; wrong working directory?", file=sys.stderr)
+                raise SystemExit(1)
+            print("[OK] %d embedded python heredoc(s) compile cleanly (no stray $ before { in f-strings)" % checked)
             PY
 
             echo "stage-build-and-verify 完成"
@@ -977,6 +1278,17 @@
 
             echo "== 1. 安装构建主机工具 =="
             apt-get update
+            if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+              (
+                cd /tmp/build/tmp
+                rm -f tzdata_*.deb
+                apt-get download tzdata
+                dpkg --unpack tzdata_*.deb
+                rm -f tzdata_*.deb
+                printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                dpkg --configure tzdata
+              )
+            fi
             apt-get install -y --no-install-recommends \
               repo rsync lz4 zstd cpio kmod openssl binutils android-sdk-libsparse-utils \
               bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
@@ -1108,7 +1420,7 @@
             with open(path, "rb") as fh:
                 magic = fh.read(4)
                 if magic != b"\x02\x21\x4c\x18":
-                    raise SystemExit(f"ERROR: Unexpected LZ4 legacy magic in official Image.lz4: ${magic.hex()}")
+                    raise SystemExit(f"ERROR: Unexpected LZ4 legacy magic in official Image.lz4: {magic.hex()}")
                 h = hashlib.sha256(magic)
                 for chunk in iter(lambda: fh.read(1 << 20), b""):
                     h.update(chunk)
