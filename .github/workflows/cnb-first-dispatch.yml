@@ -1,0 +1,617 @@
+name: CNB-first Dispatch (Pixel 10 muzel kernel)
+
+# 本工作流只负责 Pixel 10 (muzel) 6.18 内核仓库的两类目标：
+#   1) lint-arm64 —— 与 .github/workflows/ci-lint.yml 及 .cnb.yml ARM64 stage 完全对齐的完整检查；
+#   2) kernel-x86 —— 与 .github/workflows/build-muzel-ksu.yml 完全一致的 Kleaf + KernelSU LKM 构建。
+#
+# 调度策略（.github/scripts/cnb-dispatch.sh）：
+#   Tier 1：CNB 1600h 开发池（api_trigger_build_devpool*，services: [vscode]，即用即停）；
+#   Tier 2：CNB 160h 构建池（api_trigger_build_cipool*，无 services: [vscode]）；
+#   Tier 3：GitHub Actions 兜底（人工门控关闭 / 未配置 Token / 双池额度不足 / CNB API 不可达）。
+#
+# 人工门控双保险：只有 vars.CNB_TRIGGER_ENABLED == 'true' 且配置了 secrets.CNB_TOKEN 时，
+# 脚本才会调用远程 CNB OpenAPI；否则安全回退 Tier 3（executed_on=fallback_github）。
+#
+# 仅使用 workflow_dispatch，避免与现有 ci-lint.yml（push / pull_request）
+# 和 build-muzel-ksu.yml（schedule / workflow_dispatch）双跑冲突。
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'lint-arm64 = 完整 lint + 单元测试；kernel-x86 = muzel 6.18 内核构建'
+        required: true
+        type: choice
+        default: lint-arm64
+        options:
+          - lint-arm64
+          - kernel-x86
+      kernel_pixel_tag:
+        description: 'GrapheneOS/kernel_pixel tag（留空自动跟踪 frankel-stable，仅 kernel-x86 使用）'
+        required: false
+        default: ''
+        type: string
+      kernel_pixel_sha:
+        description: '可选的 40 位 Commit SHA 断言（仅 kernel-x86 使用）'
+        required: false
+        default: ''
+        type: string
+      ksu_sha:
+        description: 'tiann/KernelSU 固定的 40 位 Commit SHA（仅 kernel-x86 使用）'
+        required: false
+        default: 'fdd2012b811825045f757d6dc502707558f140f7'
+        type: string
+      ksu_version:
+        description: '静态 KSU_VERSION（30000 + ksu_sha 处的 commit 数，仅 kernel-x86 使用）'
+        required: false
+        default: '32767'
+        type: string
+      force_build:
+        description: '即使已存在匹配 Release 也强制重建（仅 kernel-x86 使用）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cnb-first-dispatch-${{ inputs.mode }}
+  cancel-in-progress: false
+
+jobs:
+  cnb-dispatch:
+    name: CNB dispatch (${{ inputs.mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    outputs:
+      executed_on: ${{ steps.dispatch.outputs.executed_on }}
+      cnb_sn: ${{ steps.dispatch.outputs.cnb_sn }}
+      cnb_status: ${{ steps.dispatch.outputs.cnb_status }}
+      fallback_reason: ${{ steps.dispatch.outputs.fallback_reason }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Map mode to CNB events
+        id: events
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          # .cnb.yml 每个 Pipeline 只有 2 个业务 stage：
+          # stage-build-and-verify + stage-workspace-hygiene。
+          case "$MODE" in
+            lint-arm64)
+              echo "devpool_event=api_trigger_build_devpool" >> "$GITHUB_OUTPUT"
+              echo "cipool_event=api_trigger_build_cipool" >> "$GITHUB_OUTPUT"
+              ;;
+            kernel-x86)
+              echo "devpool_event=api_trigger_build_devpool_kernel_x86" >> "$GITHUB_OUTPUT"
+              echo "cipool_event=api_trigger_build_cipool_kernel_x86" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "未知 mode：$MODE" >&2
+              exit 1
+              ;;
+          esac
+          echo "expected_stages=2" >> "$GITHUB_OUTPUT"
+
+      - name: Build CNB extra env JSON (kernel-x86 only)
+        id: extra_env
+        env:
+          MODE: ${{ inputs.mode }}
+          INPUT_KERNEL_TAG: ${{ inputs.kernel_pixel_tag }}
+          INPUT_KERNEL_SHA: ${{ inputs.kernel_pixel_sha }}
+          INPUT_KSU_SHA: ${{ inputs.ksu_sha }}
+          INPUT_KSU_VERSION: ${{ inputs.ksu_version }}
+          INPUT_FORCE_BUILD: ${{ inputs.force_build }}
+          EXTRA_ENV_PATH: ${{ runner.temp }}/cnb_extra_env.json
+        run: |
+          set -euo pipefail
+          # 用 python3 安全序列化（不做任何 shell 字符串拼接），只对 kernel-x86 透传构建参数。
+          python3 - "$EXTRA_ENV_PATH" <<'PY'
+          import json
+          import os
+          import sys
+
+          keys = (
+              "INPUT_KERNEL_TAG",
+              "INPUT_KERNEL_SHA",
+              "INPUT_KSU_SHA",
+              "INPUT_KSU_VERSION",
+              "INPUT_FORCE_BUILD",
+          )
+          if os.environ.get("MODE", "") == "kernel-x86":
+              payload = {key: os.environ.get(key, "") for key in keys}
+          else:
+              payload = {}
+
+          with open(sys.argv[1], "w", encoding="utf-8") as handle:
+              json.dump(payload, handle, ensure_ascii=False, sort_keys=True)
+          sys.stdout.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+          PY
+          printf 'extra_env=%s\n' "$(cat "$EXTRA_ENV_PATH")" >> "$GITHUB_OUTPUT"
+
+      - name: Dispatch with tiered fallback
+        id: dispatch
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_TRIGGER_ENABLED: ${{ vars.CNB_TRIGGER_ENABLED || 'false' }}
+          CNB_REPO: sladjkhfjklashfas/pixel10-gos-2b-kernel
+          CNB_DEVPOOL_EVENT: ${{ steps.events.outputs.devpool_event }}
+          CNB_CIPOOL_EVENT: ${{ steps.events.outputs.cipool_event }}
+          CNB_TARGET_BRANCH: ${{ github.ref_name }}
+          CNB_TARGET_SHA: ${{ github.sha }}
+          CNB_EXPECTED_STAGES: ${{ steps.events.outputs.expected_stages }}
+          CNB_EXTRA_ENV_JSON: ${{ steps.extra_env.outputs.extra_env }}
+        run: bash .github/scripts/cnb-dispatch.sh
+
+  # ---------------------------------------------------------------------------
+  # Tier 3 兜底：两个 job 严格互斥，只在对应 mode 且 CNB 回退时执行。
+  # ---------------------------------------------------------------------------
+
+  fallback-lint-github:
+    name: Fallback lint + unit tests (GitHub Actions)
+    needs: cnb-dispatch
+    if: ${{ inputs.mode == 'lint-arm64' && needs.cnb-dispatch.outputs.executed_on == 'fallback_github' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Report fallback reason
+        env:
+          EXECUTED_ON: ${{ needs.cnb-dispatch.outputs.executed_on }}
+          FALLBACK_REASON: ${{ needs.cnb-dispatch.outputs.fallback_reason }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Tier 3 fallback：CNB 未执行，已回退 GitHub Actions"
+            echo ""
+            echo "- executed_on: ${EXECUTED_ON:-unknown}"
+            echo "- fallback_reason: ${FALLBACK_REASON:-unknown}"
+            echo "- mode: lint-arm64"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Shell syntax and shellcheck audit
+        run: |
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
+          fi
+          found=0
+          for f in scripts/*.sh .github/scripts/*.sh; do
+            [ -f "$f" ] || continue
+            echo "Checking ${f}..."
+            bash -n "${f}"
+            shellcheck -x "${f}"
+            found=$((found + 1))
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "ERROR: 未找到任何 shell 脚本" >&2
+            exit 1
+          fi
+
+      - name: Python compile check and unit tests
+        run: |
+          set -euo pipefail
+          python3 -m py_compile scripts/*.py tests/*.py
+          python3 -m unittest discover -s tests -v
+
+      - name: Verify all GitHub Actions are pinned to 40-char Commit SHAs
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, re, sys
+
+          pin_re = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
+          sha_re = re.compile(r"@[0-9a-f]{40}$")
+          bad = []
+          count = 0
+          for wf in sorted(set(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml"))):
+              for lineno, line in enumerate(open(wf, encoding="utf-8"), 1):
+                  m = pin_re.match(line)
+                  if not m:
+                      continue
+                  target = m.group(1)
+                  if target.startswith("./"):
+                      continue
+                  count += 1
+                  if not sha_re.search(target):
+                      bad.append(f"{wf}:{lineno}: {target}")
+          if bad:
+              print("ERROR: Unpinned GitHub Action reference(s):", file=sys.stderr)
+              for b in bad:
+                  print(" ", b, file=sys.stderr)
+              raise SystemExit(1)
+          print(f"[OK] All {count} GitHub Action reference(s) pinned to 40-char Commit SHAs")
+          PY
+
+      - name: Verify GrapheneOS official SSH allowed_signers keys and SHA-256
+        run: |
+          set -euo pipefail
+          python3 scripts/check_allowed_signers.py keys/grapheneos_allowed_signers
+
+      - name: Public repository zero-secret & zero-PII hygiene guard
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+
+          forbidden_ext = (".pem", ".key", ".pk8", ".p12", ".jks", ".keystore")
+          forbidden_patterns = [
+              (re.compile(r"BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY"), "private key block"),
+              (re.compile(r"/Users/[A-Za-z0-9._-]+/"), "local macOS user path"),
+              (re.compile(r"/home/(?!runner\b)[A-Za-z0-9._-]+/"), "local Linux user path"),
+          ]
+          bad = []
+          for root, dirs, files in os.walk("."):
+              if ".git" in dirs:
+                  dirs.remove(".git")
+              for fn in sorted(files):
+                  path = os.path.join(root, fn)
+                  if fn.endswith(forbidden_ext):
+                      bad.append(f"{path}: forbidden secret extension")
+                      continue
+                  try:
+                      txt = open(path, "r", encoding="utf-8", errors="ignore").read()
+                  except OSError:
+                      continue
+                  for rx, label in forbidden_patterns:
+                      if rx.search(txt):
+                          bad.append(f"{path}: matched {label}")
+          if bad:
+              print("ERROR: Secret or PII hygiene violation detected:", file=sys.stderr)
+              for item in bad:
+                  print(" ", item, file=sys.stderr)
+              raise SystemExit(1)
+          print("[OK] Zero private key files or personal local paths detected in repository")
+          PY
+
+  fallback-kernel-github:
+    name: Fallback muzel 6.18 + KernelSU LKM (GitHub Actions)
+    needs: cnb-dispatch
+    if: ${{ inputs.mode == 'kernel-x86' && needs.cnb-dispatch.outputs.executed_on == 'fallback_github' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Checkout CI repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Report fallback reason (no Release is published here)
+        env:
+          EXECUTED_ON: ${{ needs.cnb-dispatch.outputs.executed_on }}
+          FALLBACK_REASON: ${{ needs.cnb-dispatch.outputs.fallback_reason }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Tier 3 fallback：CNB 未执行，改在 GitHub Actions 完成内核构建"
+            echo ""
+            echo "- executed_on: ${EXECUTED_ON:-unknown}"
+            echo "- fallback_reason: ${FALLBACK_REASON:-unknown}"
+            echo "- mode: kernel-x86"
+            echo ""
+            echo "> 本兜底 job 只上传构建产物，不创建/覆盖任何 GitHub Release，"
+            echo "> 以免与 build-muzel-ksu.yml 的发布流程产生冲突。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Resolve upstream Stable tag and deduplicate against Releases
+        id: resolve
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          INPUT_KERNEL_TAG: ${{ inputs.kernel_pixel_tag }}
+          INPUT_KERNEL_SHA: ${{ inputs.kernel_pixel_sha }}
+          INPUT_KSU_SHA: ${{ inputs.ksu_sha }}
+          INPUT_KSU_VERSION: ${{ inputs.ksu_version }}
+          INPUT_FORCE_BUILD: ${{ inputs.force_build }}
+          SCRIPTS_DIR: ${{ github.workspace }}/scripts
+        run: |
+          set -euo pipefail
+          python3 "${GITHUB_WORKSPACE}/scripts/resolve_upstream.py"
+
+      - name: Notice when no build is required
+        if: steps.resolve.outputs.should_build != 'true'
+        env:
+          REASON: ${{ steps.resolve.outputs.reason }}
+          RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          echo "::notice title=Kernel build skipped::${REASON}（release_tag=${RELEASE_TAG}）"
+
+      - name: Fetch pinned tiann/KernelSU and build signed-LKM-safe ksuinit-aarch64
+        if: steps.resolve.outputs.should_build == 'true'
+        env:
+          KSU_SHA: ${{ steps.resolve.outputs.ksu_sha }}
+        run: |
+          set -euo pipefail
+          WORK_DIR="${RUNNER_TEMP}/work"
+          PREBUILT_DIR="${RUNNER_TEMP}/prebuilt"
+          mkdir -p "${WORK_DIR}/KernelSU" "${PREBUILT_DIR}"
+          cd "${WORK_DIR}/KernelSU"
+          git init -q
+          git remote add origin https://github.com/tiann/KernelSU.git
+          git fetch --depth=1 origin "${KSU_SHA}"
+          git checkout -q FETCH_HEAD
+          ACTUAL_KSU_SHA="$(git rev-parse HEAD)"
+          echo "KernelSU HEAD: ${ACTUAL_KSU_SHA}"
+          if [[ "${ACTUAL_KSU_SHA}" != "${KSU_SHA}" ]]; then
+            echo "ERROR: KernelSU SHA mismatch! expected=${KSU_SHA}, actual=${ACTUAL_KSU_SHA}" >&2
+            exit 1
+          fi
+          # Stage kernel/ tree before deleting full KernelSU checkout after ksuinit build
+          mkdir -p "${PREBUILT_DIR}/ksu_src"
+          cp -aL "${WORK_DIR}/KernelSU/kernel" "${PREBUILT_DIR}/ksu_src/kernel"
+          chmod +x "${GITHUB_WORKSPACE}/scripts/build_ksuinit.sh"
+          "${GITHUB_WORKSPACE}/scripts/build_ksuinit.sh" \
+            "${WORK_DIR}/KernelSU" \
+            "${PREBUILT_DIR}/ksuinit-aarch64" \
+            "${PREBUILT_DIR}/ksuinit_meta.txt"
+          rm -rf "${WORK_DIR}/KernelSU" "${HOME}/.cargo/registry" "${HOME}/.cargo/git"
+
+      - name: Deep disk cleanup for Kleaf build
+        if: steps.resolve.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          echo "=== Disk before cleanup ==="
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/local/share/chromium \
+            /usr/local/graalvm \
+            /usr/local/.ghcup \
+            /usr/share/swift \
+            /usr/local/julia* \
+            /usr/local/aws-cli \
+            /usr/local/aws-sam-cli || true
+          sudo docker system prune -af --volumes 2>/dev/null || true
+          sudo apt-get clean
+          echo "=== Disk after cleanup ==="
+          df -h
+
+      - name: Install host tools
+        if: steps.resolve.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            repo \
+            rsync \
+            lz4 \
+            zstd \
+            cpio \
+            kmod \
+            openssl \
+            binutils \
+            android-sdk-libsparse-utils \
+            bc \
+            bison \
+            flex \
+            libssl-dev \
+            libelf-dev \
+            ca-certificates \
+            curl \
+            git \
+            python3
+          git config --global user.name "Kernel Builder"
+          git config --global user.email "builder@localhost"
+          git config --global color.ui false
+          repo --version
+
+      - name: Compute official prebuilt Image.lz4 SHA-256 anchor for Phase 2 parity
+        if: steps.resolve.outputs.should_build == 'true'
+        id: official-image
+        env:
+          PREBUILT_KERNEL_REV: ${{ steps.resolve.outputs.prebuilt_kernel_rev }}
+        run: |
+          set -euo pipefail
+          if [[ "${PREBUILT_KERNEL_REV}" =~ ^[0-9a-f]{40}$ ]]; then
+            TMP_IMG="${RUNNER_TEMP}/official_Image.lz4"
+            curl --retry 3 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${TMP_IMG}" \
+              "https://raw.githubusercontent.com/GrapheneOS/device_google_laguna-kernels_6.18/${PREBUILT_KERNEL_REV}/grapheneos/muzel/Image.lz4"
+            OFFICIAL_SHA="$(python3 - "${TMP_IMG}" <<'PY'
+          import hashlib, sys
+          path = sys.argv[1]
+          with open(path, "rb") as fh:
+              magic = fh.read(4)
+              if magic != b"\x02\x21\x4c\x18":
+                  raise SystemExit(f"ERROR: Unexpected LZ4 legacy magic in official Image.lz4: {magic.hex()}")
+              h = hashlib.sha256(magic)
+              for chunk in iter(lambda: fh.read(1 << 20), b""):
+                  h.update(chunk)
+          print(h.hexdigest())
+          PY
+            )"
+            rm -f "${TMP_IMG}"
+            echo "official_image_lz4_sha256=${OFFICIAL_SHA}"
+            echo "sha256=${OFFICIAL_SHA}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "PREBUILT_KERNEL_REV=${PREBUILT_KERNEL_REV} is not a 40-char SHA; setting official_image_lz4_sha256=unknown"
+            echo "sha256=unknown" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Fetch GrapheneOS/kernel_pixel and verify official SSH tag signature
+        if: steps.resolve.outputs.should_build == 'true'
+        env:
+          KERNEL_PIXEL_TAG: ${{ steps.resolve.outputs.kernel_pixel_tag }}
+          KERNEL_PIXEL_SHA: ${{ steps.resolve.outputs.kernel_pixel_sha }}
+        run: |
+          set -euo pipefail
+          WORK_DIR="${RUNNER_TEMP}/work"
+          mkdir -p "${WORK_DIR}/kernel_pixel"
+          cd "${WORK_DIR}/kernel_pixel"
+          git init -q
+          git remote add origin https://github.com/GrapheneOS/kernel_pixel.git
+          git fetch --depth=1 origin "refs/tags/${KERNEL_PIXEL_TAG}:refs/tags/${KERNEL_PIXEL_TAG}"
+          python3 "${GITHUB_WORKSPACE}/scripts/check_allowed_signers.py" \
+            "${GITHUB_WORKSPACE}/keys/grapheneos_allowed_signers"
+          git -c gpg.format=ssh \
+              -c "gpg.ssh.allowedSignersFile=${GITHUB_WORKSPACE}/keys/grapheneos_allowed_signers" \
+              tag -v "${KERNEL_PIXEL_TAG}"
+          git checkout -q "refs/tags/${KERNEL_PIXEL_TAG}"
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          echo "kernel_pixel HEAD: ${ACTUAL_SHA}"
+          if [[ "${ACTUAL_SHA}" != "${KERNEL_PIXEL_SHA}" ]]; then
+            echo "ERROR: kernel_pixel SHA mismatch! expected=${KERNEL_PIXEL_SHA}, actual=${ACTUAL_SHA}" >&2
+            exit 1
+          fi
+
+      - name: Sync Kleaf dependencies (HTTP 429 and upstream branch-rename safe)
+        if: steps.resolve.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          chmod +x "${GITHUB_WORKSPACE}/scripts/sync_manifest.py"
+          python3 "${GITHUB_WORKSPACE}/scripts/sync_manifest.py" "${RUNNER_TEMP}/work/kernel_pixel"
+          df -h
+
+      - name: Integrate KernelSU in-tree, preserve ARM64 MTE tags, and export required symbols
+        if: steps.resolve.outputs.should_build == 'true'
+        env:
+          KSU_VERSION: ${{ steps.resolve.outputs.ksu_version }}
+          KSU_ADDED_EXPORTS_FILE: ${{ runner.temp }}/ksu_added_exports.txt
+        run: |
+          set -euo pipefail
+          chmod +x \
+            "${GITHUB_WORKSPACE}/scripts/integrate_ksu.sh" \
+            "${GITHUB_WORKSPACE}/scripts/export_ksu_symbols.py" \
+            "${GITHUB_WORKSPACE}/scripts/patch_ksu_mte.py"
+          "${GITHUB_WORKSPACE}/scripts/integrate_ksu.sh" \
+            "${RUNNER_TEMP}/work/kernel_pixel" \
+            "${RUNNER_TEMP}/prebuilt/ksu_src" \
+            "${KSU_VERSION}"
+          rm -rf "${RUNNER_TEMP}/prebuilt/ksu_src"
+
+      - name: Build Pixel 10 (muzel) 6.18 kernel and signed modules via Kleaf
+        if: steps.resolve.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/work/kernel_pixel"
+          ./build_muzel.sh \
+            --repo_manifest="${PWD}:${PWD}/aosp_manifest.xml" \
+            --notrim \
+            --nokmi_symbol_list_strict_mode \
+            --nokmi_symbol_list_violations_check
+          df -h
+
+      - name: Verify hardening, OpenSSL CMS PKCS#7 signatures, and package Phase 2 outputs
+        if: steps.resolve.outputs.should_build == 'true'
+        env:
+          FRANKEL_STABLE: ${{ steps.resolve.outputs.frankel_stable }}
+          PREBUILT_KERNEL_REV: ${{ steps.resolve.outputs.prebuilt_kernel_rev }}
+          OFFICIAL_IMAGE_LZ4_SHA256: ${{ steps.official-image.outputs.sha256 }}
+          KERNEL_PIXEL_TAG: ${{ steps.resolve.outputs.kernel_pixel_tag }}
+          KERNEL_PIXEL_SHA: ${{ steps.resolve.outputs.kernel_pixel_sha }}
+          KSU_SHA: ${{ steps.resolve.outputs.ksu_sha }}
+          KSU_VERSION: ${{ steps.resolve.outputs.ksu_version }}
+          KSU_ADDED_EXPORTS_FILE: ${{ runner.temp }}/ksu_added_exports.txt
+          KSU_META_FILE: ${{ runner.temp }}/prebuilt/ksuinit_meta.txt
+        run: |
+          set -euo pipefail
+          chmod +x "${GITHUB_WORKSPACE}/scripts/verify_and_package.sh"
+          "${GITHUB_WORKSPACE}/scripts/verify_and_package.sh" \
+            "${RUNNER_TEMP}/work/kernel_pixel" \
+            "${RUNNER_TEMP}/artifacts" \
+            "${KSU_VERSION}" \
+            "${RUNNER_TEMP}/prebuilt/ksuinit-aarch64"
+
+      - name: Pre-upload safety audit (SHA-256 + zero private keys)
+        if: steps.resolve.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/artifacts"
+          sha256sum -c SHA256SUMS.txt
+          if [[ -n "$(find . \( -name "*.pem" -o -name "*.key" -o -name "*.pk8" \) -print -quit)" ]]; then
+            echo "ERROR: Private key artifact detected before artifact upload!" >&2
+            exit 1
+          fi
+
+      - name: Publish failure diagnostic handoff summary
+        if: failure() && steps.resolve.outputs.should_build == 'true'
+        env:
+          FRANKEL_STABLE: ${{ steps.resolve.outputs.frankel_stable }}
+          PREBUILT_KERNEL_REV: ${{ steps.resolve.outputs.prebuilt_kernel_rev }}
+          KERNEL_PIXEL_TAG: ${{ steps.resolve.outputs.kernel_pixel_tag }}
+          KERNEL_PIXEL_SHA: ${{ steps.resolve.outputs.kernel_pixel_sha }}
+          KERNEL_SOURCE_MODE: ${{ steps.resolve.outputs.kernel_source_mode }}
+          KSU_SHA: ${{ steps.resolve.outputs.ksu_sha }}
+          KSU_VERSION: ${{ steps.resolve.outputs.ksu_version }}
+          RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          COMMON_SHA="$(git -C "${RUNNER_TEMP}/work/kernel_pixel/common" rev-parse HEAD 2>/dev/null || echo unavailable)"
+          {
+            echo "## Build Failed — Diagnostic Handoff Context"
+            echo ""
+            echo "> 未发布任何 Release（兜底 job 只做构建校验）。"
+            echo "> 复制本表格与失败 step 日志尾部，用于排查上游 patch / anchor / symbol 漂移。"
+            echo ""
+            echo "| Field | Value |"
+            echo "| :--- | :--- |"
+            echo "| Workflow Run | ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID} |"
+            echo "| GrapheneOS frankel-stable | ${FRANKEL_STABLE} |"
+            echo "| device_google_laguna-kernels_6.18 | ${PREBUILT_KERNEL_REV} |"
+            echo "| GrapheneOS/kernel_pixel | ${KERNEL_PIXEL_TAG} (${KERNEL_PIXEL_SHA}, mode=${KERNEL_SOURCE_MODE}) |"
+            echo "| common HEAD | ${COMMON_SHA} |"
+            echo "| tiann/KernelSU | ${KSU_SHA} (KSU_VERSION=${KSU_VERSION}) |"
+            echo "| Target Release Tag | ${RELEASE_TAG} |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Publish build summary
+        if: steps.resolve.outputs.should_build == 'true'
+        env:
+          FRANKEL_STABLE: ${{ steps.resolve.outputs.frankel_stable }}
+          PREBUILT_KERNEL_REV: ${{ steps.resolve.outputs.prebuilt_kernel_rev }}
+          KERNEL_PIXEL_TAG: ${{ steps.resolve.outputs.kernel_pixel_tag }}
+          KERNEL_PIXEL_SHA: ${{ steps.resolve.outputs.kernel_pixel_sha }}
+          KSU_SHA: ${{ steps.resolve.outputs.ksu_sha }}
+          KSU_VERSION: ${{ steps.resolve.outputs.ksu_version }}
+          RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Pixel 10 (muzel) 6.18 + KernelSU LKM Build Summary (GitHub fallback)"
+            echo ""
+            echo "- Release Tag (artifact 名称前缀): ${RELEASE_TAG}"
+            echo "- GrapheneOS frankel-stable: ${FRANKEL_STABLE}"
+            echo "- device_google_laguna-kernels_6.18: ${PREBUILT_KERNEL_REV}"
+            echo "- GrapheneOS/kernel_pixel: ${KERNEL_PIXEL_TAG} (${KERNEL_PIXEL_SHA})"
+            echo "- tiann/KernelSU: ${KSU_SHA} (KSU_VERSION=${KSU_VERSION})"
+            echo ""
+            echo "### Build Metadata"
+            echo '```text'
+            cat "${RUNNER_TEMP}/artifacts/BUILD_INFO.txt"
+            echo '```'
+            echo ""
+            echo "### KernelSU Symbol Audit"
+            echo '```text'
+            cat "${RUNNER_TEMP}/artifacts/KSU_SYMBOL_AUDIT.txt"
+            echo '```'
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo '```text'
+            cat "${RUNNER_TEMP}/artifacts/SHA256SUMS.txt"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload verified Phase 2 build artifacts
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.resolve.outputs.release_tag }}-github-fallback
+          path: ${{ runner.temp }}/artifacts/
+          retention-days: 30
+          if-no-files-found: error

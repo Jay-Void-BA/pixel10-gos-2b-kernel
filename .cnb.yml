@@ -1,0 +1,1188 @@
+# CNB 云原生构建配置（Pixel 10 / muzel：GrapheneOS 6.18 Kleaf + KernelSU LKM）
+#
+# 门控：本文件顶层只有 "**"，其下只定义 api_trigger_* 与 web_trigger_* 手动事件；
+# 不配置任何自动触发事件键，只暴露 API / 页面手动触发入口。
+#
+# 配额形态：
+#   * api_trigger_build_devpool / api_trigger_build_devpool_kernel_x86
+#       —— 16 核 + services: [vscode]，消耗 1600h 开发池；
+#   * api_trigger_build_cipool / api_trigger_build_cipool_kernel_x86
+#       —— 16 核、无 vscode，消耗 160h 构建池；
+#   * web_trigger_build / web_trigger_build_kernel_x86
+#       —— 页面手动触发，无 vscode，与构建池同形态。
+#
+# 任务隔离：CNB 不同 stage 之间仅共享 /workspace。每个 Pipeline 只设 2 个业务 stage：
+#   1) stage-build-and-verify   自包含完成工具安装、ci-lint 全量检查或完整 Kleaf 构建与产物校验；
+#   2) stage-workspace-hygiene  最后把 /workspace 恢复为 git status --porcelain 为空的干净状态，
+#                               防止 git-backup 因构建残留持续膨胀。
+#
+# 目录隔离：KernelSU / kernel_pixel 源码、Android NDK、Rust/Cargo 缓存、Kleaf 输出与
+# 打包产物全部位于 /tmp/build（/workspace 之外）；基础镜像统一使用官方 ubuntu:24.04。
+
+"**":
+
+  # 1600h 开发池：ARM64 16 核 + vscode，执行与 GitHub ci-lint 完全对齐的完整检查套件
+  api_trigger_build_devpool:
+    - name: pixel10-kernel-arm64-devpool
+      runner:
+        cpus: 16
+        tags: cnb:arch:arm64:v8
+      services:
+        - vscode
+      docker:
+        image: ubuntu:24.04
+      env:
+        TMPDIR: /tmp/build/tmp
+        PYTHONPYCACHEPREFIX: /tmp/build/pycache
+      stages:
+        - name: stage-build-and-verify
+          script: |
+            set -eu
+            export DEBIAN_FRONTEND=noninteractive
+            cd /workspace
+            mkdir -p /tmp/build/tmp /tmp/build/pycache
+            export TMPDIR=/tmp/build/tmp
+            export PYTHONPYCACHEPREFIX=/tmp/build/pycache
+            git config --global --add safe.directory /workspace || true
+
+            echo "== 1. 安装 shellcheck / python3 / git / ssh-keygen =="
+            if ! command -v shellcheck >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1 || ! command -v ssh-keygen >/dev/null 2>&1 || ! command -v lz4 >/dev/null 2>&1; then
+              apt-get update
+              apt-get install -y --no-install-recommends shellcheck python3 git openssh-client lz4 ca-certificates
+            fi
+
+            echo "== 2. bash -n 与 shellcheck -x =="
+            found=0
+            for f in scripts/*.sh .github/scripts/*.sh; do
+              [ -f "$f" ] || continue
+              echo "Checking $f..."
+              bash -n "$f"
+              shellcheck -x "$f"
+              found=$((found + 1))
+            done
+            if [ "$found" -eq 0 ]; then
+              echo "ERROR: 未找到任何 shell 脚本" >&2
+              exit 1
+            fi
+
+            echo "== 3. Python 编译检查与单元测试 =="
+            python3 -m py_compile scripts/*.py tests/*.py
+            python3 -m unittest discover -s tests -v
+
+            echo "== 4. 校验 .github/workflows 中全部 uses: 均固定 40 位 Commit SHA =="
+            python3 - <<'PY'
+            import glob, re, sys
+
+            pin_re = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
+            sha_re = re.compile(r"@[0-9a-f]{40}$")
+            bad = []
+            count = 0
+            for wf in sorted(set(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml"))):
+                for lineno, line in enumerate(open(wf, encoding="utf-8"), 1):
+                    m = pin_re.match(line)
+                    if not m:
+                        continue
+                    target = m.group(1)
+                    if target.startswith("./"):
+                        continue
+                    count += 1
+                    if not sha_re.search(target):
+                        bad.append(f"${wf}:${lineno}: ${target}")
+            if bad:
+                print("ERROR: Unpinned GitHub Action reference(s):", file=sys.stderr)
+                for b in bad:
+                    print(" ", b, file=sys.stderr)
+                raise SystemExit(1)
+            print(f"[OK] All ${count} GitHub Action reference(s) pinned to 40-char Commit SHAs")
+            PY
+
+            echo "== 5. GrapheneOS 官方 SSH allowed_signers 与 SHA-256 =="
+            python3 scripts/check_allowed_signers.py keys/grapheneos_allowed_signers
+
+            echo "== 6. 零私钥 / 零本地用户路径（PII）扫描 =="
+            python3 - <<'PY'
+            import os, re, sys
+
+            forbidden_ext = (".pem", ".key", ".pk8", ".p12", ".jks", ".keystore")
+            forbidden_patterns = [
+                (re.compile(r"BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY"), "private key block"),
+                (re.compile(r"/[U]sers/[A-Za-z0-9._-]+/"), "local macOS user path"),
+                (re.compile(r"/[h]ome/(?!runner\b)[A-Za-z0-9._-]+/"), "local Linux user path"),
+            ]
+            bad = []
+            for root, dirs, files in os.walk("."):
+                if ".git" in dirs:
+                    dirs.remove(".git")
+                for fn in sorted(files):
+                    path = os.path.join(root, fn)
+                    if fn.endswith(forbidden_ext):
+                        bad.append(f"${path}: forbidden secret extension")
+                        continue
+                    try:
+                        txt = open(path, "r", encoding="utf-8", errors="ignore").read()
+                    except OSError:
+                        continue
+                    for rx, label in forbidden_patterns:
+                        if rx.search(txt):
+                            bad.append(f"${path}: matched ${label}")
+            if bad:
+                print("ERROR: Secret or PII hygiene violation detected:", file=sys.stderr)
+                for item in bad:
+                    print(" ", item, file=sys.stderr)
+                raise SystemExit(1)
+            print("[OK] Zero private key files or personal local paths detected in repository")
+            PY
+
+            echo "stage-build-and-verify 完成"
+        - name: stage-workspace-hygiene
+          script: |
+            set -eu
+            cd /workspace
+            if ! command -v git >/dev/null 2>&1; then
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends git
+            fi
+            git config --global --add safe.directory /workspace || true
+            git checkout -- . && git clean -fd && git clean -fdX
+            if [ -n "$(git status --porcelain)" ]; then
+              echo "错误：/workspace 仍有未提交改动，git-backup 会膨胀：" >&2
+              git status --porcelain >&2
+              exit 1
+            fi
+            echo "workspace 干净：git status --porcelain 为空"
+  # 160h 构建池：与 devpool 相同的 ARM64 ci-lint 套件，不声明 services: [vscode]
+  api_trigger_build_cipool:
+    - name: pixel10-kernel-arm64-cipool
+      runner:
+        cpus: 16
+        tags: cnb:arch:arm64:v8
+      docker:
+        image: ubuntu:24.04
+      env:
+        TMPDIR: /tmp/build/tmp
+        PYTHONPYCACHEPREFIX: /tmp/build/pycache
+      stages:
+        - name: stage-build-and-verify
+          script: |
+            set -eu
+            export DEBIAN_FRONTEND=noninteractive
+            cd /workspace
+            mkdir -p /tmp/build/tmp /tmp/build/pycache
+            export TMPDIR=/tmp/build/tmp
+            export PYTHONPYCACHEPREFIX=/tmp/build/pycache
+            git config --global --add safe.directory /workspace || true
+
+            echo "== 1. 安装 shellcheck / python3 / git / ssh-keygen =="
+            if ! command -v shellcheck >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1 || ! command -v ssh-keygen >/dev/null 2>&1 || ! command -v lz4 >/dev/null 2>&1; then
+              apt-get update
+              apt-get install -y --no-install-recommends shellcheck python3 git openssh-client lz4 ca-certificates
+            fi
+
+            echo "== 2. bash -n 与 shellcheck -x =="
+            found=0
+            for f in scripts/*.sh .github/scripts/*.sh; do
+              [ -f "$f" ] || continue
+              echo "Checking $f..."
+              bash -n "$f"
+              shellcheck -x "$f"
+              found=$((found + 1))
+            done
+            if [ "$found" -eq 0 ]; then
+              echo "ERROR: 未找到任何 shell 脚本" >&2
+              exit 1
+            fi
+
+            echo "== 3. Python 编译检查与单元测试 =="
+            python3 -m py_compile scripts/*.py tests/*.py
+            python3 -m unittest discover -s tests -v
+
+            echo "== 4. 校验 .github/workflows 中全部 uses: 均固定 40 位 Commit SHA =="
+            python3 - <<'PY'
+            import glob, re, sys
+
+            pin_re = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
+            sha_re = re.compile(r"@[0-9a-f]{40}$")
+            bad = []
+            count = 0
+            for wf in sorted(set(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml"))):
+                for lineno, line in enumerate(open(wf, encoding="utf-8"), 1):
+                    m = pin_re.match(line)
+                    if not m:
+                        continue
+                    target = m.group(1)
+                    if target.startswith("./"):
+                        continue
+                    count += 1
+                    if not sha_re.search(target):
+                        bad.append(f"${wf}:${lineno}: ${target}")
+            if bad:
+                print("ERROR: Unpinned GitHub Action reference(s):", file=sys.stderr)
+                for b in bad:
+                    print(" ", b, file=sys.stderr)
+                raise SystemExit(1)
+            print(f"[OK] All ${count} GitHub Action reference(s) pinned to 40-char Commit SHAs")
+            PY
+
+            echo "== 5. GrapheneOS 官方 SSH allowed_signers 与 SHA-256 =="
+            python3 scripts/check_allowed_signers.py keys/grapheneos_allowed_signers
+
+            echo "== 6. 零私钥 / 零本地用户路径（PII）扫描 =="
+            python3 - <<'PY'
+            import os, re, sys
+
+            forbidden_ext = (".pem", ".key", ".pk8", ".p12", ".jks", ".keystore")
+            forbidden_patterns = [
+                (re.compile(r"BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY"), "private key block"),
+                (re.compile(r"/[U]sers/[A-Za-z0-9._-]+/"), "local macOS user path"),
+                (re.compile(r"/[h]ome/(?!runner\b)[A-Za-z0-9._-]+/"), "local Linux user path"),
+            ]
+            bad = []
+            for root, dirs, files in os.walk("."):
+                if ".git" in dirs:
+                    dirs.remove(".git")
+                for fn in sorted(files):
+                    path = os.path.join(root, fn)
+                    if fn.endswith(forbidden_ext):
+                        bad.append(f"${path}: forbidden secret extension")
+                        continue
+                    try:
+                        txt = open(path, "r", encoding="utf-8", errors="ignore").read()
+                    except OSError:
+                        continue
+                    for rx, label in forbidden_patterns:
+                        if rx.search(txt):
+                            bad.append(f"${path}: matched ${label}")
+            if bad:
+                print("ERROR: Secret or PII hygiene violation detected:", file=sys.stderr)
+                for item in bad:
+                    print(" ", item, file=sys.stderr)
+                raise SystemExit(1)
+            print("[OK] Zero private key files or personal local paths detected in repository")
+            PY
+
+            echo "stage-build-and-verify 完成"
+        - name: stage-workspace-hygiene
+          script: |
+            set -eu
+            cd /workspace
+            if ! command -v git >/dev/null 2>&1; then
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends git
+            fi
+            git config --global --add safe.directory /workspace || true
+            git checkout -- . && git clean -fd && git clean -fdX
+            if [ -n "$(git status --porcelain)" ]; then
+              echo "错误：/workspace 仍有未提交改动，git-backup 会膨胀：" >&2
+              git status --porcelain >&2
+              exit 1
+            fi
+            echo "workspace 干净：git status --porcelain 为空"
+  # x86_64 显式降级（实测依据）：
+  #   * AOSP Kleaf / GrapheneOS kernel_pixel 内置的 prebuilts/clang/host/linux-x86、
+  #     prebuilts/build-tools/linux-x86 与 Bazel host 工具链只提供 linux-x86_64 预编译二进制；
+  #   * scripts/build_ksuinit.sh 依赖 Google 官方 Android NDK r27-r29，而 NDK 官方仅发布
+  #     linux-x86_64 压缩包（android-ndk-r27c-linux.zip），ARM64 容器无法原生执行。
+  # 因此完整内核构建固定在 x86_64 runner 上显式执行，lint 仍优先 ARM64。
+  # 1600h 开发池：x86_64 16 核 + vscode，完整 Kleaf + KernelSU 构建与产物校验
+  api_trigger_build_devpool_kernel_x86:
+    - name: pixel10-kernel-x86-devpool
+      runner:
+        cpus: 16
+        tags: cnb:arch:amd64
+      services:
+        - vscode
+      docker:
+        image: ubuntu:24.04
+      env:
+        TMPDIR: /tmp/build/tmp
+        PYTHONPYCACHEPREFIX: /tmp/build/pycache
+        RUSTUP_HOME: /tmp/build/rustup
+        CARGO_HOME: /tmp/build/cargo
+        XDG_CACHE_HOME: /tmp/build/cache
+        BAZELISK_HOME: /tmp/build/bazelisk
+        RUNNER_TEMP: /tmp/build
+        GITHUB_OUTPUT: /tmp/build/github_output
+        GITHUB_STEP_SUMMARY: /tmp/build/github_step_summary.md
+        SCRIPTS_DIR: /workspace/scripts
+        RUST_TOOLCHAIN: "1.100.1"
+        INPUT_KERNEL_TAG: ""
+        INPUT_KERNEL_SHA: ""
+        INPUT_KSU_SHA: "fdd2012b811825045f757d6dc502707558f140f7"
+        INPUT_KSU_VERSION: "32767"
+        INPUT_FORCE_BUILD: "false"
+        ANDROID_NDK_HOME: /tmp/build/ndk/27.2.12479018
+        ANDROID_NDK_ROOT: /tmp/build/ndk/27.2.12479018
+      stages:
+        - name: stage-build-and-verify
+          script: |
+            set -eu
+            export DEBIAN_FRONTEND=noninteractive
+            cd /workspace
+            mkdir -p /tmp/build/tmp /tmp/build/work /tmp/build/prebuilt /tmp/build/artifacts /tmp/build/rustup /tmp/build/cargo /tmp/build/cache /tmp/build/pycache
+            export TMPDIR=/tmp/build/tmp
+            export PYTHONPYCACHEPREFIX=/tmp/build/pycache
+            export RUSTUP_HOME=/tmp/build/rustup
+            export CARGO_HOME=/tmp/build/cargo
+            export PATH="/tmp/build/cargo/bin:$PATH"
+            export RUNNER_TEMP=/tmp/build
+            export RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.100.1}"
+            git config --global --add safe.directory /workspace || true
+            git config --global user.name "Kernel Builder"
+            git config --global user.email "builder@localhost"
+            git config --global color.ui false
+
+            echo "== 1. 安装构建主机工具 =="
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              repo rsync lz4 zstd cpio kmod openssl binutils android-sdk-libsparse-utils \
+              bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
+              openssh-client sudo
+            repo --version
+
+            echo "== 2. 构建前静态预检（bash -n / py_compile）=="
+            found=0
+            for f in scripts/*.sh; do
+              [ -f "$f" ] || continue
+              bash -n "$f"
+              found=$((found + 1))
+            done
+            if [ "$found" -eq 0 ]; then
+              echo "ERROR: 未找到 scripts/*.sh" >&2
+              exit 1
+            fi
+            python3 -m py_compile scripts/*.py tests/*.py
+
+            echo "== 3. Rust 1.100.1（RUSTUP_HOME/CARGO_HOME 均位于 /tmp/build）=="
+            if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
+              curl --proto '=https' --tlsv1.2 -sSf --retry 3 -o /tmp/build/rustup-init.sh https://sh.rustup.rs
+              sh /tmp/build/rustup-init.sh -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+            fi
+            rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+            rustup target add --toolchain "$RUST_TOOLCHAIN" aarch64-linux-android
+            rustc --version
+            cargo --version
+
+            echo "== 4. Android NDK r27c（Google 官方仅发布 linux-x86_64 包）=="
+            NDK_DIR=/tmp/build/ndk/27.2.12479018
+            if [ ! -d "$NDK_DIR" ]; then
+              rm -rf /tmp/build/ndk
+              mkdir -p /tmp/build/ndk
+              curl -fL --retry 3 --retry-delay 2 -o /tmp/build/android-ndk-r27c-linux.zip https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+              unzip -q /tmp/build/android-ndk-r27c-linux.zip -d /tmp/build/ndk
+              mv /tmp/build/ndk/android-ndk-r27c "$NDK_DIR"
+              rm -f /tmp/build/android-ndk-r27c-linux.zip
+            fi
+            export ANDROID_NDK_HOME="$NDK_DIR"
+            export ANDROID_NDK_ROOT="$NDK_DIR"
+            "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version
+
+            echo "== 5. 解析上游 GrapheneOS Stable / kernel_pixel / KernelSU =="
+            OUT=/tmp/build/github_output
+            rm -f "$OUT"
+            export GITHUB_OUTPUT="$OUT"
+            export GITHUB_STEP_SUMMARY=/tmp/build/github_step_summary.md
+            export SCRIPTS_DIR=/workspace/scripts
+            export INPUT_KERNEL_TAG="${INPUT_KERNEL_TAG:-}"
+            export INPUT_KERNEL_SHA="${INPUT_KERNEL_SHA:-}"
+            export INPUT_KSU_SHA="${INPUT_KSU_SHA:-fdd2012b811825045f757d6dc502707558f140f7}"
+            export INPUT_KSU_VERSION="${INPUT_KSU_VERSION:-32767}"
+            export INPUT_FORCE_BUILD="${INPUT_FORCE_BUILD:-false}"
+            python3 /workspace/scripts/resolve_upstream.py
+            if [ ! -s "$OUT" ]; then
+              echo "ERROR: resolve_upstream.py 未写出 $OUT" >&2
+              exit 1
+            fi
+            get_out() {
+              sed -n "s/^$1=//p" "$OUT" | tail -n 1
+            }
+            SHOULD_BUILD="$(get_out should_build)"
+            echo "=== 上游解析结果 ==="
+            cat "$OUT"
+            if [ "$SHOULD_BUILD" != "true" ]; then
+              echo "上游判定无需构建（should_build=$SHOULD_BUILD）：$(get_out reason)"
+              exit 0
+            fi
+
+            FRANKEL_STABLE="$(get_out frankel_stable)"
+            PREBUILT_KERNEL_REV="$(get_out prebuilt_kernel_rev)"
+            KERNEL_PIXEL_TAG="$(get_out kernel_pixel_tag)"
+            KERNEL_PIXEL_SHA="$(get_out kernel_pixel_sha)"
+            KSU_SHA="$(get_out ksu_sha)"
+            KSU_VERSION="$(get_out ksu_version)"
+
+            case "$KERNEL_PIXEL_TAG" in
+              [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+              *) echo "ERROR: 非法 kernel_pixel_tag=$KERNEL_PIXEL_TAG" >&2; exit 1 ;;
+            esac
+            for v in "$KERNEL_PIXEL_SHA" "$KSU_SHA"; do
+              case "$v" in
+                *[!0-9a-f]*|"") echo "ERROR: 非法 40 位 Commit SHA: $v" >&2; exit 1 ;;
+              esac
+              if [ "${#v}" -ne 40 ]; then
+                echo "ERROR: 非法 40 位 Commit SHA: $v" >&2
+                exit 1
+              fi
+            done
+            case "$KSU_VERSION" in
+              *[!0-9]*|"") echo "ERROR: 非法 KSU_VERSION=$KSU_VERSION" >&2; exit 1 ;;
+            esac
+
+            echo "== 6. 拉取 pinned KernelSU 并构建 ksuinit-aarch64 =="
+            WORK=/tmp/build/work
+            PREBUILT=/tmp/build/prebuilt
+            KSU_DIR="$WORK/KernelSU"
+            rm -rf "$KSU_DIR"
+            mkdir -p "$KSU_DIR" "$PREBUILT"
+            cd "$KSU_DIR"
+            git init -q
+            git remote add origin https://github.com/tiann/KernelSU.git
+            git fetch --depth=1 origin "$KSU_SHA"
+            git checkout -q FETCH_HEAD
+            ACTUAL_KSU_SHA="$(git rev-parse HEAD)"
+            echo "KernelSU HEAD: $ACTUAL_KSU_SHA"
+            if [ "$ACTUAL_KSU_SHA" != "$KSU_SHA" ]; then
+              echo "ERROR: KernelSU SHA mismatch! expected=$KSU_SHA, actual=$ACTUAL_KSU_SHA" >&2
+              exit 1
+            fi
+            mkdir -p "$PREBUILT/ksu_src"
+            cp -aL "$KSU_DIR/kernel" "$PREBUILT/ksu_src/kernel"
+            chmod +x /workspace/scripts/build_ksuinit.sh
+            /workspace/scripts/build_ksuinit.sh "$KSU_DIR" "$PREBUILT/ksuinit-aarch64" "$PREBUILT/ksuinit_meta.txt"
+            rm -rf "$KSU_DIR" "$CARGO_HOME/registry" "$CARGO_HOME/git"
+
+            echo "== 7. 计算官方 prebuilt Image.lz4 SHA-256 锚点 =="
+            OFFICIAL_IMAGE_LZ4_SHA256=unknown
+            case "$PREBUILT_KERNEL_REV" in
+              *[!0-9a-f]*|"") ;;
+              *)
+                if [ "${#PREBUILT_KERNEL_REV}" -eq 40 ]; then
+                  TMP_IMG=/tmp/build/official_Image.lz4
+                  curl --retry 3 --retry-delay 2 --retry-all-errors -fsSL -o "$TMP_IMG" "https://raw.githubusercontent.com/GrapheneOS/device_google_laguna-kernels_6.18/$PREBUILT_KERNEL_REV/grapheneos/muzel/Image.lz4"
+                  OFFICIAL_IMAGE_LZ4_SHA256="$(python3 - "$TMP_IMG" <<'PY'
+            import hashlib, sys
+            path = sys.argv[1]
+            with open(path, "rb") as fh:
+                magic = fh.read(4)
+                if magic != b"\x02\x21\x4c\x18":
+                    raise SystemExit(f"ERROR: Unexpected LZ4 legacy magic in official Image.lz4: ${magic.hex()}")
+                h = hashlib.sha256(magic)
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+            print(h.hexdigest())
+            PY
+            )"
+                  rm -f "$TMP_IMG"
+                fi
+                ;;
+            esac
+            export OFFICIAL_IMAGE_LZ4_SHA256
+            echo "official_image_lz4_sha256=$OFFICIAL_IMAGE_LZ4_SHA256"
+
+            echo "== 8. 拉取 GrapheneOS/kernel_pixel 并验证官方 SSH tag 签名 =="
+            KERNEL_DIR="$WORK/kernel_pixel"
+            rm -rf "$KERNEL_DIR"
+            mkdir -p "$KERNEL_DIR"
+            cd "$KERNEL_DIR"
+            git init -q
+            git remote add origin https://github.com/GrapheneOS/kernel_pixel.git
+            git fetch --depth=1 origin "refs/tags/$KERNEL_PIXEL_TAG:refs/tags/$KERNEL_PIXEL_TAG"
+            python3 /workspace/scripts/check_allowed_signers.py /workspace/keys/grapheneos_allowed_signers
+            git -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=/workspace/keys/grapheneos_allowed_signers" tag -v "$KERNEL_PIXEL_TAG"
+            git checkout -q "refs/tags/$KERNEL_PIXEL_TAG"
+            ACTUAL_KERNEL_SHA="$(git rev-parse HEAD)"
+            echo "kernel_pixel HEAD: $ACTUAL_KERNEL_SHA"
+            if [ "$ACTUAL_KERNEL_SHA" != "$KERNEL_PIXEL_SHA" ]; then
+              echo "ERROR: kernel_pixel SHA mismatch! expected=$KERNEL_PIXEL_SHA, actual=$ACTUAL_KERNEL_SHA" >&2
+              exit 1
+            fi
+
+            echo "== 9. 同步 Kleaf 依赖清单（HTTP 429 / 分支改名安全）=="
+            python3 /workspace/scripts/sync_manifest.py "$KERNEL_DIR"
+            df -h
+
+            echo "== 10. 集成 KernelSU 到 kernel 树并导出符号 =="
+            export KSU_ADDED_EXPORTS_FILE=/tmp/build/ksu_added_exports.txt
+            chmod +x /workspace/scripts/integrate_ksu.sh /workspace/scripts/export_ksu_symbols.py /workspace/scripts/patch_ksu_mte.py
+            /workspace/scripts/integrate_ksu.sh "$KERNEL_DIR" "$PREBUILT/ksu_src" "$KSU_VERSION"
+            rm -rf "$PREBUILT/ksu_src"
+
+            echo "== 11. Kleaf 构建 muzel 6.18 内核与已签名模块 =="
+            cd "$KERNEL_DIR"
+            ./build_muzel.sh --repo_manifest="${PWD}:${PWD}/aosp_manifest.xml" --notrim --nokmi_symbol_list_strict_mode --nokmi_symbol_list_violations_check
+            df -h
+
+            echo "== 12. 校验产物、SHA-256 与零私钥扩展名 =="
+            export KSU_META_FILE=/tmp/build/prebuilt/ksuinit_meta.txt
+            export FRANKEL_STABLE PREBUILT_KERNEL_REV OFFICIAL_IMAGE_LZ4_SHA256
+            export KERNEL_PIXEL_TAG KERNEL_PIXEL_SHA KSU_SHA KSU_VERSION
+            chmod +x /workspace/scripts/verify_and_package.sh
+            /workspace/scripts/verify_and_package.sh "$KERNEL_DIR" /tmp/build/artifacts "$KSU_VERSION" "$PREBUILT/ksuinit-aarch64"
+            cd /tmp/build/artifacts
+            sha256sum -c SHA256SUMS.txt
+            if find . \( -name '*.pem' -o -name '*.key' -o -name '*.pk8' -o -name '*.p12' -o -name '*.jks' -o -name '*.keystore' \) -print -quit | grep -q .; then
+              echo "ERROR: 打包产物中发现私钥扩展名文件" >&2
+              exit 1
+            fi
+            ls -lh
+            echo "stage-build-and-verify 完成：产物位于 /tmp/build/artifacts"
+        - name: stage-workspace-hygiene
+          script: |
+            set -eu
+            cd /workspace
+            if ! command -v git >/dev/null 2>&1; then
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends git
+            fi
+            git config --global --add safe.directory /workspace || true
+            git checkout -- . && git clean -fd && git clean -fdX
+            if [ -n "$(git status --porcelain)" ]; then
+              echo "错误：/workspace 仍有未提交改动，git-backup 会膨胀：" >&2
+              git status --porcelain >&2
+              exit 1
+            fi
+            echo "workspace 干净：git status --porcelain 为空"
+  # 160h 构建池：x86_64 16 核、无 vscode，完整内核构建（降级依据见上方注释）
+  api_trigger_build_cipool_kernel_x86:
+    - name: pixel10-kernel-x86-cipool
+      runner:
+        cpus: 16
+        tags: cnb:arch:amd64
+      docker:
+        image: ubuntu:24.04
+      env:
+        TMPDIR: /tmp/build/tmp
+        PYTHONPYCACHEPREFIX: /tmp/build/pycache
+        RUSTUP_HOME: /tmp/build/rustup
+        CARGO_HOME: /tmp/build/cargo
+        XDG_CACHE_HOME: /tmp/build/cache
+        BAZELISK_HOME: /tmp/build/bazelisk
+        RUNNER_TEMP: /tmp/build
+        GITHUB_OUTPUT: /tmp/build/github_output
+        GITHUB_STEP_SUMMARY: /tmp/build/github_step_summary.md
+        SCRIPTS_DIR: /workspace/scripts
+        RUST_TOOLCHAIN: "1.100.1"
+        INPUT_KERNEL_TAG: ""
+        INPUT_KERNEL_SHA: ""
+        INPUT_KSU_SHA: "fdd2012b811825045f757d6dc502707558f140f7"
+        INPUT_KSU_VERSION: "32767"
+        INPUT_FORCE_BUILD: "false"
+        ANDROID_NDK_HOME: /tmp/build/ndk/27.2.12479018
+        ANDROID_NDK_ROOT: /tmp/build/ndk/27.2.12479018
+      stages:
+        - name: stage-build-and-verify
+          script: |
+            set -eu
+            export DEBIAN_FRONTEND=noninteractive
+            cd /workspace
+            mkdir -p /tmp/build/tmp /tmp/build/work /tmp/build/prebuilt /tmp/build/artifacts /tmp/build/rustup /tmp/build/cargo /tmp/build/cache /tmp/build/pycache
+            export TMPDIR=/tmp/build/tmp
+            export PYTHONPYCACHEPREFIX=/tmp/build/pycache
+            export RUSTUP_HOME=/tmp/build/rustup
+            export CARGO_HOME=/tmp/build/cargo
+            export PATH="/tmp/build/cargo/bin:$PATH"
+            export RUNNER_TEMP=/tmp/build
+            export RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.100.1}"
+            git config --global --add safe.directory /workspace || true
+            git config --global user.name "Kernel Builder"
+            git config --global user.email "builder@localhost"
+            git config --global color.ui false
+
+            echo "== 1. 安装构建主机工具 =="
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              repo rsync lz4 zstd cpio kmod openssl binutils android-sdk-libsparse-utils \
+              bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
+              openssh-client sudo
+            repo --version
+
+            echo "== 2. 构建前静态预检（bash -n / py_compile）=="
+            found=0
+            for f in scripts/*.sh; do
+              [ -f "$f" ] || continue
+              bash -n "$f"
+              found=$((found + 1))
+            done
+            if [ "$found" -eq 0 ]; then
+              echo "ERROR: 未找到 scripts/*.sh" >&2
+              exit 1
+            fi
+            python3 -m py_compile scripts/*.py tests/*.py
+
+            echo "== 3. Rust 1.100.1（RUSTUP_HOME/CARGO_HOME 均位于 /tmp/build）=="
+            if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
+              curl --proto '=https' --tlsv1.2 -sSf --retry 3 -o /tmp/build/rustup-init.sh https://sh.rustup.rs
+              sh /tmp/build/rustup-init.sh -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+            fi
+            rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+            rustup target add --toolchain "$RUST_TOOLCHAIN" aarch64-linux-android
+            rustc --version
+            cargo --version
+
+            echo "== 4. Android NDK r27c（Google 官方仅发布 linux-x86_64 包）=="
+            NDK_DIR=/tmp/build/ndk/27.2.12479018
+            if [ ! -d "$NDK_DIR" ]; then
+              rm -rf /tmp/build/ndk
+              mkdir -p /tmp/build/ndk
+              curl -fL --retry 3 --retry-delay 2 -o /tmp/build/android-ndk-r27c-linux.zip https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+              unzip -q /tmp/build/android-ndk-r27c-linux.zip -d /tmp/build/ndk
+              mv /tmp/build/ndk/android-ndk-r27c "$NDK_DIR"
+              rm -f /tmp/build/android-ndk-r27c-linux.zip
+            fi
+            export ANDROID_NDK_HOME="$NDK_DIR"
+            export ANDROID_NDK_ROOT="$NDK_DIR"
+            "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version
+
+            echo "== 5. 解析上游 GrapheneOS Stable / kernel_pixel / KernelSU =="
+            OUT=/tmp/build/github_output
+            rm -f "$OUT"
+            export GITHUB_OUTPUT="$OUT"
+            export GITHUB_STEP_SUMMARY=/tmp/build/github_step_summary.md
+            export SCRIPTS_DIR=/workspace/scripts
+            export INPUT_KERNEL_TAG="${INPUT_KERNEL_TAG:-}"
+            export INPUT_KERNEL_SHA="${INPUT_KERNEL_SHA:-}"
+            export INPUT_KSU_SHA="${INPUT_KSU_SHA:-fdd2012b811825045f757d6dc502707558f140f7}"
+            export INPUT_KSU_VERSION="${INPUT_KSU_VERSION:-32767}"
+            export INPUT_FORCE_BUILD="${INPUT_FORCE_BUILD:-false}"
+            python3 /workspace/scripts/resolve_upstream.py
+            if [ ! -s "$OUT" ]; then
+              echo "ERROR: resolve_upstream.py 未写出 $OUT" >&2
+              exit 1
+            fi
+            get_out() {
+              sed -n "s/^$1=//p" "$OUT" | tail -n 1
+            }
+            SHOULD_BUILD="$(get_out should_build)"
+            echo "=== 上游解析结果 ==="
+            cat "$OUT"
+            if [ "$SHOULD_BUILD" != "true" ]; then
+              echo "上游判定无需构建（should_build=$SHOULD_BUILD）：$(get_out reason)"
+              exit 0
+            fi
+
+            FRANKEL_STABLE="$(get_out frankel_stable)"
+            PREBUILT_KERNEL_REV="$(get_out prebuilt_kernel_rev)"
+            KERNEL_PIXEL_TAG="$(get_out kernel_pixel_tag)"
+            KERNEL_PIXEL_SHA="$(get_out kernel_pixel_sha)"
+            KSU_SHA="$(get_out ksu_sha)"
+            KSU_VERSION="$(get_out ksu_version)"
+
+            case "$KERNEL_PIXEL_TAG" in
+              [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+              *) echo "ERROR: 非法 kernel_pixel_tag=$KERNEL_PIXEL_TAG" >&2; exit 1 ;;
+            esac
+            for v in "$KERNEL_PIXEL_SHA" "$KSU_SHA"; do
+              case "$v" in
+                *[!0-9a-f]*|"") echo "ERROR: 非法 40 位 Commit SHA: $v" >&2; exit 1 ;;
+              esac
+              if [ "${#v}" -ne 40 ]; then
+                echo "ERROR: 非法 40 位 Commit SHA: $v" >&2
+                exit 1
+              fi
+            done
+            case "$KSU_VERSION" in
+              *[!0-9]*|"") echo "ERROR: 非法 KSU_VERSION=$KSU_VERSION" >&2; exit 1 ;;
+            esac
+
+            echo "== 6. 拉取 pinned KernelSU 并构建 ksuinit-aarch64 =="
+            WORK=/tmp/build/work
+            PREBUILT=/tmp/build/prebuilt
+            KSU_DIR="$WORK/KernelSU"
+            rm -rf "$KSU_DIR"
+            mkdir -p "$KSU_DIR" "$PREBUILT"
+            cd "$KSU_DIR"
+            git init -q
+            git remote add origin https://github.com/tiann/KernelSU.git
+            git fetch --depth=1 origin "$KSU_SHA"
+            git checkout -q FETCH_HEAD
+            ACTUAL_KSU_SHA="$(git rev-parse HEAD)"
+            echo "KernelSU HEAD: $ACTUAL_KSU_SHA"
+            if [ "$ACTUAL_KSU_SHA" != "$KSU_SHA" ]; then
+              echo "ERROR: KernelSU SHA mismatch! expected=$KSU_SHA, actual=$ACTUAL_KSU_SHA" >&2
+              exit 1
+            fi
+            mkdir -p "$PREBUILT/ksu_src"
+            cp -aL "$KSU_DIR/kernel" "$PREBUILT/ksu_src/kernel"
+            chmod +x /workspace/scripts/build_ksuinit.sh
+            /workspace/scripts/build_ksuinit.sh "$KSU_DIR" "$PREBUILT/ksuinit-aarch64" "$PREBUILT/ksuinit_meta.txt"
+            rm -rf "$KSU_DIR" "$CARGO_HOME/registry" "$CARGO_HOME/git"
+
+            echo "== 7. 计算官方 prebuilt Image.lz4 SHA-256 锚点 =="
+            OFFICIAL_IMAGE_LZ4_SHA256=unknown
+            case "$PREBUILT_KERNEL_REV" in
+              *[!0-9a-f]*|"") ;;
+              *)
+                if [ "${#PREBUILT_KERNEL_REV}" -eq 40 ]; then
+                  TMP_IMG=/tmp/build/official_Image.lz4
+                  curl --retry 3 --retry-delay 2 --retry-all-errors -fsSL -o "$TMP_IMG" "https://raw.githubusercontent.com/GrapheneOS/device_google_laguna-kernels_6.18/$PREBUILT_KERNEL_REV/grapheneos/muzel/Image.lz4"
+                  OFFICIAL_IMAGE_LZ4_SHA256="$(python3 - "$TMP_IMG" <<'PY'
+            import hashlib, sys
+            path = sys.argv[1]
+            with open(path, "rb") as fh:
+                magic = fh.read(4)
+                if magic != b"\x02\x21\x4c\x18":
+                    raise SystemExit(f"ERROR: Unexpected LZ4 legacy magic in official Image.lz4: ${magic.hex()}")
+                h = hashlib.sha256(magic)
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+            print(h.hexdigest())
+            PY
+            )"
+                  rm -f "$TMP_IMG"
+                fi
+                ;;
+            esac
+            export OFFICIAL_IMAGE_LZ4_SHA256
+            echo "official_image_lz4_sha256=$OFFICIAL_IMAGE_LZ4_SHA256"
+
+            echo "== 8. 拉取 GrapheneOS/kernel_pixel 并验证官方 SSH tag 签名 =="
+            KERNEL_DIR="$WORK/kernel_pixel"
+            rm -rf "$KERNEL_DIR"
+            mkdir -p "$KERNEL_DIR"
+            cd "$KERNEL_DIR"
+            git init -q
+            git remote add origin https://github.com/GrapheneOS/kernel_pixel.git
+            git fetch --depth=1 origin "refs/tags/$KERNEL_PIXEL_TAG:refs/tags/$KERNEL_PIXEL_TAG"
+            python3 /workspace/scripts/check_allowed_signers.py /workspace/keys/grapheneos_allowed_signers
+            git -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=/workspace/keys/grapheneos_allowed_signers" tag -v "$KERNEL_PIXEL_TAG"
+            git checkout -q "refs/tags/$KERNEL_PIXEL_TAG"
+            ACTUAL_KERNEL_SHA="$(git rev-parse HEAD)"
+            echo "kernel_pixel HEAD: $ACTUAL_KERNEL_SHA"
+            if [ "$ACTUAL_KERNEL_SHA" != "$KERNEL_PIXEL_SHA" ]; then
+              echo "ERROR: kernel_pixel SHA mismatch! expected=$KERNEL_PIXEL_SHA, actual=$ACTUAL_KERNEL_SHA" >&2
+              exit 1
+            fi
+
+            echo "== 9. 同步 Kleaf 依赖清单（HTTP 429 / 分支改名安全）=="
+            python3 /workspace/scripts/sync_manifest.py "$KERNEL_DIR"
+            df -h
+
+            echo "== 10. 集成 KernelSU 到 kernel 树并导出符号 =="
+            export KSU_ADDED_EXPORTS_FILE=/tmp/build/ksu_added_exports.txt
+            chmod +x /workspace/scripts/integrate_ksu.sh /workspace/scripts/export_ksu_symbols.py /workspace/scripts/patch_ksu_mte.py
+            /workspace/scripts/integrate_ksu.sh "$KERNEL_DIR" "$PREBUILT/ksu_src" "$KSU_VERSION"
+            rm -rf "$PREBUILT/ksu_src"
+
+            echo "== 11. Kleaf 构建 muzel 6.18 内核与已签名模块 =="
+            cd "$KERNEL_DIR"
+            ./build_muzel.sh --repo_manifest="${PWD}:${PWD}/aosp_manifest.xml" --notrim --nokmi_symbol_list_strict_mode --nokmi_symbol_list_violations_check
+            df -h
+
+            echo "== 12. 校验产物、SHA-256 与零私钥扩展名 =="
+            export KSU_META_FILE=/tmp/build/prebuilt/ksuinit_meta.txt
+            export FRANKEL_STABLE PREBUILT_KERNEL_REV OFFICIAL_IMAGE_LZ4_SHA256
+            export KERNEL_PIXEL_TAG KERNEL_PIXEL_SHA KSU_SHA KSU_VERSION
+            chmod +x /workspace/scripts/verify_and_package.sh
+            /workspace/scripts/verify_and_package.sh "$KERNEL_DIR" /tmp/build/artifacts "$KSU_VERSION" "$PREBUILT/ksuinit-aarch64"
+            cd /tmp/build/artifacts
+            sha256sum -c SHA256SUMS.txt
+            if find . \( -name '*.pem' -o -name '*.key' -o -name '*.pk8' -o -name '*.p12' -o -name '*.jks' -o -name '*.keystore' \) -print -quit | grep -q .; then
+              echo "ERROR: 打包产物中发现私钥扩展名文件" >&2
+              exit 1
+            fi
+            ls -lh
+            echo "stage-build-and-verify 完成：产物位于 /tmp/build/artifacts"
+        - name: stage-workspace-hygiene
+          script: |
+            set -eu
+            cd /workspace
+            if ! command -v git >/dev/null 2>&1; then
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends git
+            fi
+            git config --global --add safe.directory /workspace || true
+            git checkout -- . && git clean -fd && git clean -fdX
+            if [ -n "$(git status --porcelain)" ]; then
+              echo "错误：/workspace 仍有未提交改动，git-backup 会膨胀：" >&2
+              git status --porcelain >&2
+              exit 1
+            fi
+            echo "workspace 干净：git status --porcelain 为空"
+  # 页面手动触发：ARM64 16 核、无 vscode，与 cipool 相同的完整 ci-lint 套件
+  web_trigger_build:
+    - name: pixel10-kernel-arm64-web
+      runner:
+        cpus: 16
+        tags: cnb:arch:arm64:v8
+      docker:
+        image: ubuntu:24.04
+      env:
+        TMPDIR: /tmp/build/tmp
+        PYTHONPYCACHEPREFIX: /tmp/build/pycache
+      stages:
+        - name: stage-build-and-verify
+          script: |
+            set -eu
+            export DEBIAN_FRONTEND=noninteractive
+            cd /workspace
+            mkdir -p /tmp/build/tmp /tmp/build/pycache
+            export TMPDIR=/tmp/build/tmp
+            export PYTHONPYCACHEPREFIX=/tmp/build/pycache
+            git config --global --add safe.directory /workspace || true
+
+            echo "== 1. 安装 shellcheck / python3 / git / ssh-keygen =="
+            if ! command -v shellcheck >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1 || ! command -v ssh-keygen >/dev/null 2>&1 || ! command -v lz4 >/dev/null 2>&1; then
+              apt-get update
+              apt-get install -y --no-install-recommends shellcheck python3 git openssh-client lz4 ca-certificates
+            fi
+
+            echo "== 2. bash -n 与 shellcheck -x =="
+            found=0
+            for f in scripts/*.sh .github/scripts/*.sh; do
+              [ -f "$f" ] || continue
+              echo "Checking $f..."
+              bash -n "$f"
+              shellcheck -x "$f"
+              found=$((found + 1))
+            done
+            if [ "$found" -eq 0 ]; then
+              echo "ERROR: 未找到任何 shell 脚本" >&2
+              exit 1
+            fi
+
+            echo "== 3. Python 编译检查与单元测试 =="
+            python3 -m py_compile scripts/*.py tests/*.py
+            python3 -m unittest discover -s tests -v
+
+            echo "== 4. 校验 .github/workflows 中全部 uses: 均固定 40 位 Commit SHA =="
+            python3 - <<'PY'
+            import glob, re, sys
+
+            pin_re = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
+            sha_re = re.compile(r"@[0-9a-f]{40}$")
+            bad = []
+            count = 0
+            for wf in sorted(set(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml"))):
+                for lineno, line in enumerate(open(wf, encoding="utf-8"), 1):
+                    m = pin_re.match(line)
+                    if not m:
+                        continue
+                    target = m.group(1)
+                    if target.startswith("./"):
+                        continue
+                    count += 1
+                    if not sha_re.search(target):
+                        bad.append(f"${wf}:${lineno}: ${target}")
+            if bad:
+                print("ERROR: Unpinned GitHub Action reference(s):", file=sys.stderr)
+                for b in bad:
+                    print(" ", b, file=sys.stderr)
+                raise SystemExit(1)
+            print(f"[OK] All ${count} GitHub Action reference(s) pinned to 40-char Commit SHAs")
+            PY
+
+            echo "== 5. GrapheneOS 官方 SSH allowed_signers 与 SHA-256 =="
+            python3 scripts/check_allowed_signers.py keys/grapheneos_allowed_signers
+
+            echo "== 6. 零私钥 / 零本地用户路径（PII）扫描 =="
+            python3 - <<'PY'
+            import os, re, sys
+
+            forbidden_ext = (".pem", ".key", ".pk8", ".p12", ".jks", ".keystore")
+            forbidden_patterns = [
+                (re.compile(r"BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY"), "private key block"),
+                (re.compile(r"/[U]sers/[A-Za-z0-9._-]+/"), "local macOS user path"),
+                (re.compile(r"/[h]ome/(?!runner\b)[A-Za-z0-9._-]+/"), "local Linux user path"),
+            ]
+            bad = []
+            for root, dirs, files in os.walk("."):
+                if ".git" in dirs:
+                    dirs.remove(".git")
+                for fn in sorted(files):
+                    path = os.path.join(root, fn)
+                    if fn.endswith(forbidden_ext):
+                        bad.append(f"${path}: forbidden secret extension")
+                        continue
+                    try:
+                        txt = open(path, "r", encoding="utf-8", errors="ignore").read()
+                    except OSError:
+                        continue
+                    for rx, label in forbidden_patterns:
+                        if rx.search(txt):
+                            bad.append(f"${path}: matched ${label}")
+            if bad:
+                print("ERROR: Secret or PII hygiene violation detected:", file=sys.stderr)
+                for item in bad:
+                    print(" ", item, file=sys.stderr)
+                raise SystemExit(1)
+            print("[OK] Zero private key files or personal local paths detected in repository")
+            PY
+
+            echo "stage-build-and-verify 完成"
+        - name: stage-workspace-hygiene
+          script: |
+            set -eu
+            cd /workspace
+            if ! command -v git >/dev/null 2>&1; then
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends git
+            fi
+            git config --global --add safe.directory /workspace || true
+            git checkout -- . && git clean -fd && git clean -fdX
+            if [ -n "$(git status --porcelain)" ]; then
+              echo "错误：/workspace 仍有未提交改动，git-backup 会膨胀：" >&2
+              git status --porcelain >&2
+              exit 1
+            fi
+            echo "workspace 干净：git status --porcelain 为空"
+  # 页面手动触发：x86_64 16 核、无 vscode，完整内核构建（降级依据见上方注释）
+  web_trigger_build_kernel_x86:
+    - name: pixel10-kernel-x86-web
+      runner:
+        cpus: 16
+        tags: cnb:arch:amd64
+      docker:
+        image: ubuntu:24.04
+      env:
+        TMPDIR: /tmp/build/tmp
+        PYTHONPYCACHEPREFIX: /tmp/build/pycache
+        RUSTUP_HOME: /tmp/build/rustup
+        CARGO_HOME: /tmp/build/cargo
+        XDG_CACHE_HOME: /tmp/build/cache
+        BAZELISK_HOME: /tmp/build/bazelisk
+        RUNNER_TEMP: /tmp/build
+        GITHUB_OUTPUT: /tmp/build/github_output
+        GITHUB_STEP_SUMMARY: /tmp/build/github_step_summary.md
+        SCRIPTS_DIR: /workspace/scripts
+        RUST_TOOLCHAIN: "1.100.1"
+        INPUT_KERNEL_TAG: ""
+        INPUT_KERNEL_SHA: ""
+        INPUT_KSU_SHA: "fdd2012b811825045f757d6dc502707558f140f7"
+        INPUT_KSU_VERSION: "32767"
+        INPUT_FORCE_BUILD: "false"
+        ANDROID_NDK_HOME: /tmp/build/ndk/27.2.12479018
+        ANDROID_NDK_ROOT: /tmp/build/ndk/27.2.12479018
+      stages:
+        - name: stage-build-and-verify
+          script: |
+            set -eu
+            export DEBIAN_FRONTEND=noninteractive
+            cd /workspace
+            mkdir -p /tmp/build/tmp /tmp/build/work /tmp/build/prebuilt /tmp/build/artifacts /tmp/build/rustup /tmp/build/cargo /tmp/build/cache /tmp/build/pycache
+            export TMPDIR=/tmp/build/tmp
+            export PYTHONPYCACHEPREFIX=/tmp/build/pycache
+            export RUSTUP_HOME=/tmp/build/rustup
+            export CARGO_HOME=/tmp/build/cargo
+            export PATH="/tmp/build/cargo/bin:$PATH"
+            export RUNNER_TEMP=/tmp/build
+            export RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.100.1}"
+            git config --global --add safe.directory /workspace || true
+            git config --global user.name "Kernel Builder"
+            git config --global user.email "builder@localhost"
+            git config --global color.ui false
+
+            echo "== 1. 安装构建主机工具 =="
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              repo rsync lz4 zstd cpio kmod openssl binutils android-sdk-libsparse-utils \
+              bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
+              openssh-client sudo
+            repo --version
+
+            echo "== 2. 构建前静态预检（bash -n / py_compile）=="
+            found=0
+            for f in scripts/*.sh; do
+              [ -f "$f" ] || continue
+              bash -n "$f"
+              found=$((found + 1))
+            done
+            if [ "$found" -eq 0 ]; then
+              echo "ERROR: 未找到 scripts/*.sh" >&2
+              exit 1
+            fi
+            python3 -m py_compile scripts/*.py tests/*.py
+
+            echo "== 3. Rust 1.100.1（RUSTUP_HOME/CARGO_HOME 均位于 /tmp/build）=="
+            if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
+              curl --proto '=https' --tlsv1.2 -sSf --retry 3 -o /tmp/build/rustup-init.sh https://sh.rustup.rs
+              sh /tmp/build/rustup-init.sh -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+            fi
+            rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+            rustup target add --toolchain "$RUST_TOOLCHAIN" aarch64-linux-android
+            rustc --version
+            cargo --version
+
+            echo "== 4. Android NDK r27c（Google 官方仅发布 linux-x86_64 包）=="
+            NDK_DIR=/tmp/build/ndk/27.2.12479018
+            if [ ! -d "$NDK_DIR" ]; then
+              rm -rf /tmp/build/ndk
+              mkdir -p /tmp/build/ndk
+              curl -fL --retry 3 --retry-delay 2 -o /tmp/build/android-ndk-r27c-linux.zip https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+              unzip -q /tmp/build/android-ndk-r27c-linux.zip -d /tmp/build/ndk
+              mv /tmp/build/ndk/android-ndk-r27c "$NDK_DIR"
+              rm -f /tmp/build/android-ndk-r27c-linux.zip
+            fi
+            export ANDROID_NDK_HOME="$NDK_DIR"
+            export ANDROID_NDK_ROOT="$NDK_DIR"
+            "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version
+
+            echo "== 5. 解析上游 GrapheneOS Stable / kernel_pixel / KernelSU =="
+            OUT=/tmp/build/github_output
+            rm -f "$OUT"
+            export GITHUB_OUTPUT="$OUT"
+            export GITHUB_STEP_SUMMARY=/tmp/build/github_step_summary.md
+            export SCRIPTS_DIR=/workspace/scripts
+            export INPUT_KERNEL_TAG="${INPUT_KERNEL_TAG:-}"
+            export INPUT_KERNEL_SHA="${INPUT_KERNEL_SHA:-}"
+            export INPUT_KSU_SHA="${INPUT_KSU_SHA:-fdd2012b811825045f757d6dc502707558f140f7}"
+            export INPUT_KSU_VERSION="${INPUT_KSU_VERSION:-32767}"
+            export INPUT_FORCE_BUILD="${INPUT_FORCE_BUILD:-false}"
+            python3 /workspace/scripts/resolve_upstream.py
+            if [ ! -s "$OUT" ]; then
+              echo "ERROR: resolve_upstream.py 未写出 $OUT" >&2
+              exit 1
+            fi
+            get_out() {
+              sed -n "s/^$1=//p" "$OUT" | tail -n 1
+            }
+            SHOULD_BUILD="$(get_out should_build)"
+            echo "=== 上游解析结果 ==="
+            cat "$OUT"
+            if [ "$SHOULD_BUILD" != "true" ]; then
+              echo "上游判定无需构建（should_build=$SHOULD_BUILD）：$(get_out reason)"
+              exit 0
+            fi
+
+            FRANKEL_STABLE="$(get_out frankel_stable)"
+            PREBUILT_KERNEL_REV="$(get_out prebuilt_kernel_rev)"
+            KERNEL_PIXEL_TAG="$(get_out kernel_pixel_tag)"
+            KERNEL_PIXEL_SHA="$(get_out kernel_pixel_sha)"
+            KSU_SHA="$(get_out ksu_sha)"
+            KSU_VERSION="$(get_out ksu_version)"
+
+            case "$KERNEL_PIXEL_TAG" in
+              [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+              *) echo "ERROR: 非法 kernel_pixel_tag=$KERNEL_PIXEL_TAG" >&2; exit 1 ;;
+            esac
+            for v in "$KERNEL_PIXEL_SHA" "$KSU_SHA"; do
+              case "$v" in
+                *[!0-9a-f]*|"") echo "ERROR: 非法 40 位 Commit SHA: $v" >&2; exit 1 ;;
+              esac
+              if [ "${#v}" -ne 40 ]; then
+                echo "ERROR: 非法 40 位 Commit SHA: $v" >&2
+                exit 1
+              fi
+            done
+            case "$KSU_VERSION" in
+              *[!0-9]*|"") echo "ERROR: 非法 KSU_VERSION=$KSU_VERSION" >&2; exit 1 ;;
+            esac
+
+            echo "== 6. 拉取 pinned KernelSU 并构建 ksuinit-aarch64 =="
+            WORK=/tmp/build/work
+            PREBUILT=/tmp/build/prebuilt
+            KSU_DIR="$WORK/KernelSU"
+            rm -rf "$KSU_DIR"
+            mkdir -p "$KSU_DIR" "$PREBUILT"
+            cd "$KSU_DIR"
+            git init -q
+            git remote add origin https://github.com/tiann/KernelSU.git
+            git fetch --depth=1 origin "$KSU_SHA"
+            git checkout -q FETCH_HEAD
+            ACTUAL_KSU_SHA="$(git rev-parse HEAD)"
+            echo "KernelSU HEAD: $ACTUAL_KSU_SHA"
+            if [ "$ACTUAL_KSU_SHA" != "$KSU_SHA" ]; then
+              echo "ERROR: KernelSU SHA mismatch! expected=$KSU_SHA, actual=$ACTUAL_KSU_SHA" >&2
+              exit 1
+            fi
+            mkdir -p "$PREBUILT/ksu_src"
+            cp -aL "$KSU_DIR/kernel" "$PREBUILT/ksu_src/kernel"
+            chmod +x /workspace/scripts/build_ksuinit.sh
+            /workspace/scripts/build_ksuinit.sh "$KSU_DIR" "$PREBUILT/ksuinit-aarch64" "$PREBUILT/ksuinit_meta.txt"
+            rm -rf "$KSU_DIR" "$CARGO_HOME/registry" "$CARGO_HOME/git"
+
+            echo "== 7. 计算官方 prebuilt Image.lz4 SHA-256 锚点 =="
+            OFFICIAL_IMAGE_LZ4_SHA256=unknown
+            case "$PREBUILT_KERNEL_REV" in
+              *[!0-9a-f]*|"") ;;
+              *)
+                if [ "${#PREBUILT_KERNEL_REV}" -eq 40 ]; then
+                  TMP_IMG=/tmp/build/official_Image.lz4
+                  curl --retry 3 --retry-delay 2 --retry-all-errors -fsSL -o "$TMP_IMG" "https://raw.githubusercontent.com/GrapheneOS/device_google_laguna-kernels_6.18/$PREBUILT_KERNEL_REV/grapheneos/muzel/Image.lz4"
+                  OFFICIAL_IMAGE_LZ4_SHA256="$(python3 - "$TMP_IMG" <<'PY'
+            import hashlib, sys
+            path = sys.argv[1]
+            with open(path, "rb") as fh:
+                magic = fh.read(4)
+                if magic != b"\x02\x21\x4c\x18":
+                    raise SystemExit(f"ERROR: Unexpected LZ4 legacy magic in official Image.lz4: ${magic.hex()}")
+                h = hashlib.sha256(magic)
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+            print(h.hexdigest())
+            PY
+            )"
+                  rm -f "$TMP_IMG"
+                fi
+                ;;
+            esac
+            export OFFICIAL_IMAGE_LZ4_SHA256
+            echo "official_image_lz4_sha256=$OFFICIAL_IMAGE_LZ4_SHA256"
+
+            echo "== 8. 拉取 GrapheneOS/kernel_pixel 并验证官方 SSH tag 签名 =="
+            KERNEL_DIR="$WORK/kernel_pixel"
+            rm -rf "$KERNEL_DIR"
+            mkdir -p "$KERNEL_DIR"
+            cd "$KERNEL_DIR"
+            git init -q
+            git remote add origin https://github.com/GrapheneOS/kernel_pixel.git
+            git fetch --depth=1 origin "refs/tags/$KERNEL_PIXEL_TAG:refs/tags/$KERNEL_PIXEL_TAG"
+            python3 /workspace/scripts/check_allowed_signers.py /workspace/keys/grapheneos_allowed_signers
+            git -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=/workspace/keys/grapheneos_allowed_signers" tag -v "$KERNEL_PIXEL_TAG"
+            git checkout -q "refs/tags/$KERNEL_PIXEL_TAG"
+            ACTUAL_KERNEL_SHA="$(git rev-parse HEAD)"
+            echo "kernel_pixel HEAD: $ACTUAL_KERNEL_SHA"
+            if [ "$ACTUAL_KERNEL_SHA" != "$KERNEL_PIXEL_SHA" ]; then
+              echo "ERROR: kernel_pixel SHA mismatch! expected=$KERNEL_PIXEL_SHA, actual=$ACTUAL_KERNEL_SHA" >&2
+              exit 1
+            fi
+
+            echo "== 9. 同步 Kleaf 依赖清单（HTTP 429 / 分支改名安全）=="
+            python3 /workspace/scripts/sync_manifest.py "$KERNEL_DIR"
+            df -h
+
+            echo "== 10. 集成 KernelSU 到 kernel 树并导出符号 =="
+            export KSU_ADDED_EXPORTS_FILE=/tmp/build/ksu_added_exports.txt
+            chmod +x /workspace/scripts/integrate_ksu.sh /workspace/scripts/export_ksu_symbols.py /workspace/scripts/patch_ksu_mte.py
+            /workspace/scripts/integrate_ksu.sh "$KERNEL_DIR" "$PREBUILT/ksu_src" "$KSU_VERSION"
+            rm -rf "$PREBUILT/ksu_src"
+
+            echo "== 11. Kleaf 构建 muzel 6.18 内核与已签名模块 =="
+            cd "$KERNEL_DIR"
+            ./build_muzel.sh --repo_manifest="${PWD}:${PWD}/aosp_manifest.xml" --notrim --nokmi_symbol_list_strict_mode --nokmi_symbol_list_violations_check
+            df -h
+
+            echo "== 12. 校验产物、SHA-256 与零私钥扩展名 =="
+            export KSU_META_FILE=/tmp/build/prebuilt/ksuinit_meta.txt
+            export FRANKEL_STABLE PREBUILT_KERNEL_REV OFFICIAL_IMAGE_LZ4_SHA256
+            export KERNEL_PIXEL_TAG KERNEL_PIXEL_SHA KSU_SHA KSU_VERSION
+            chmod +x /workspace/scripts/verify_and_package.sh
+            /workspace/scripts/verify_and_package.sh "$KERNEL_DIR" /tmp/build/artifacts "$KSU_VERSION" "$PREBUILT/ksuinit-aarch64"
+            cd /tmp/build/artifacts
+            sha256sum -c SHA256SUMS.txt
+            if find . \( -name '*.pem' -o -name '*.key' -o -name '*.pk8' -o -name '*.p12' -o -name '*.jks' -o -name '*.keystore' \) -print -quit | grep -q .; then
+              echo "ERROR: 打包产物中发现私钥扩展名文件" >&2
+              exit 1
+            fi
+            ls -lh
+            echo "stage-build-and-verify 完成：产物位于 /tmp/build/artifacts"
+        - name: stage-workspace-hygiene
+          script: |
+            set -eu
+            cd /workspace
+            if ! command -v git >/dev/null 2>&1; then
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends git
+            fi
+            git config --global --add safe.directory /workspace || true
+            git checkout -- . && git clean -fd && git clean -fdX
+            if [ -n "$(git status --porcelain)" ]; then
+              echo "错误：/workspace 仍有未提交改动，git-backup 会膨胀：" >&2
+              git status --porcelain >&2
+              exit 1
+            fi
+            echo "workspace 干净：git status --porcelain 为空"
