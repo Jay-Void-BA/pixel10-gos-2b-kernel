@@ -73,6 +73,7 @@ EXTRA_ENV_JSON="{}"
 WORKSPACE_SN=""
 WORKSPACE_MODE=0
 WORKSPACE_CLEANED=0
+WORKSPACE_CLEANUP_ATTEMPTED=0
 
 log() {
     printf '[cnb-dispatch] %s\n' "$*"
@@ -123,32 +124,64 @@ build_start_body() {
 stop_workspace() {
     local sn="$1"
     local body
+    local stop_ok=0
+    local delete_ok=0
+    local attempt
+    local backoff
     [ -n "$sn" ] || return 0
-    if [ "$WORKSPACE_CLEANED" -eq 1 ]; then
+    if [ "$WORKSPACE_CLEANED" -eq 1 ] || [ "$WORKSPACE_CLEANUP_ATTEMPTED" -eq 1 ]; then
         return 0
     fi
-    WORKSPACE_CLEANED=1
 
     body="$(python3 -c 'import json, sys; print(json.dumps({"sn": sys.argv[1]}))' "$sn")"
-    if cnb_request POST "/workspace/stop" "$body" >/dev/null 2>&1; then
-        log "workspace/stop 成功：sn=${sn}"
-    else
-        log "workspace/stop 失败（忽略）：sn=${sn}"
-    fi
-    if cnb_request POST "/workspace/delete" "$body" >/dev/null 2>&1; then
-        log "workspace/delete 成功：sn=${sn}"
-    else
-        log "workspace/delete 失败（忽略）：sn=${sn}"
+    for attempt in 1 2 3 4; do
+        if [ "$stop_ok" -eq 0 ]; then
+            if cnb_request POST "/workspace/stop" "$body" >/dev/null 2>&1; then
+                log "workspace/stop 成功（第 ${attempt} 次）：sn=${sn}"
+                stop_ok=1
+            else
+                log "workspace/stop 失败（第 ${attempt}/4 次）：sn=${sn}"
+            fi
+        fi
+        if [ "$delete_ok" -eq 0 ]; then
+            if cnb_request POST "/workspace/delete" "$body" >/dev/null 2>&1; then
+                log "workspace/delete 成功（第 ${attempt} 次）：sn=${sn}"
+                delete_ok=1
+            else
+                log "workspace/delete 失败（第 ${attempt}/4 次）：sn=${sn}"
+            fi
+        fi
+        if [ "$stop_ok" -eq 1 ] && [ "$delete_ok" -eq 1 ]; then
+            WORKSPACE_CLEANED=1
+            return 0
+        fi
+        if [ "$attempt" -lt 4 ]; then
+            backoff=$((attempt * attempt * 2))
+            sleep "$backoff"
+        fi
+    done
+
+    WORKSPACE_CLEANUP_ATTEMPTED=1
+    log "警告：workspace 清理未完全成功（stop_ok=${stop_ok}, delete_ok=${delete_ok}, sn=${sn}），请立即在 CNB 控制台核查工作区释放以防 64 核持续计费！"
+    echo "::warning::CNB workspace cleanup incomplete (sn=${sn}, stop_ok=${stop_ok}, delete_ok=${delete_ok}) — check CNB console to prevent 64C billing leak!" >&2
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+        {
+            echo "### ⚠️ CNB 工作区自动清理未完全成功"
+            echo "- \`sn=${sn}\` (\`stop_ok=${stop_ok}\`, \`delete_ok=${delete_ok}\`)"
+            echo "- 请立即在 CNB 控制台确认该工作区已停止并删除，避免 64 核持续计费。"
+        } >> "$GITHUB_STEP_SUMMARY" || true
     fi
 }
 
 cleanup() {
     local status=$?
+    trap - EXIT
+    trap '' INT TERM
     if [ "$WORKSPACE_MODE" -eq 1 ] && [ -n "$WORKSPACE_SN" ]; then
         # 无论正常结束、失败还是被中断，都兜底回收开发池工作区。
         stop_workspace "$WORKSPACE_SN" || true
     fi
-    rm -rf "$WORK_DIR"
+    rm -rf "$WORK_DIR" || true
     exit "$status"
 }
 trap cleanup EXIT
@@ -293,13 +326,21 @@ poll_build() {
     done
 }
 
-# 按业务 stage-* 判定真实成败；没有业务 stage 时退回整体状态。
+# 按业务 stage-* 判定真实成败；严格校验 stage 数量与全量 success（skipped 默认失败）。
 judge_build() {
+    if [ "$CNB_EXPECTED_STAGES" -gt 0 ] && [ "$BUSINESS_TOTAL" -lt "$CNB_EXPECTED_STAGES" ]; then
+        log "业务 stage 数量不足：actual=${BUSINESS_TOTAL} < expected=${CNB_EXPECTED_STAGES}"
+        return 1
+    fi
     if [ "$BUSINESS_TOTAL" -gt 0 ]; then
         if [ "$BUSINESS_FAILED" -ne 0 ]; then
             return 1
         fi
         if [ "$BUSINESS_TERMINAL" -ne "$BUSINESS_TOTAL" ]; then
+            return 1
+        fi
+        if [ "$BUSINESS_SUCCESS" -ne "$BUSINESS_TOTAL" ]; then
+            log "存在非 success 终态的业务 stage：success=${BUSINESS_SUCCESS}/${BUSINESS_TOTAL}"
             return 1
         fi
         return 0
@@ -541,12 +582,21 @@ main() {
         name="${pair%%=*}"
         number="${pair#*=}"
         case "$number" in
-            ''|*[!0-9]*)
-                log "${name} 不是非负整数：${number}"
+            ''|*[!0-9]*|0[0-9]*)
+                log "${name} 不是合法十进制非负整数（禁止前导零）：${number}"
                 exit 1
                 ;;
         esac
     done
+
+    if [ "$CNB_POLL_INTERVAL_SEC" -lt 1 ]; then
+        log "CNB_POLL_INTERVAL_SEC 必须 >= 1（当前 ${CNB_POLL_INTERVAL_SEC}）"
+        exit 1
+    fi
+    if [ "$CNB_POLL_TIMEOUT_SEC" -lt 1 ]; then
+        log "CNB_POLL_TIMEOUT_SEC 必须 >= 1（当前 ${CNB_POLL_TIMEOUT_SEC}）"
+        exit 1
+    fi
 
     if [ "$CNB_TRIGGER_ENABLED" != "true" ]; then
         log "CNB_TRIGGER_ENABLED=${CNB_TRIGGER_ENABLED}（未显式设为 true），不远程调用 CNB API"
@@ -599,13 +649,13 @@ main() {
             if [ "$poll_rc" -eq 0 ]; then
                 build_ok=1
                 judge_build || build_ok=0
-                stop_workspace "$STARTED_SN"
+                stop_workspace "$STARTED_SN" || true
                 finish_cnb cnb_devpool "$STARTED_SN" "$build_ok"
             elif [ "$poll_rc" -eq 2 ]; then
-                stop_workspace "$STARTED_SN"
+                stop_workspace "$STARTED_SN" || true
                 finish_timeout cnb_devpool "$STARTED_SN"
             else
-                stop_workspace "$STARTED_SN"
+                stop_workspace "$STARTED_SN" || true
                 fallback_github status_api_unreachable "$STARTED_SN"
             fi
         else

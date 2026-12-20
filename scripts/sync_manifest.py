@@ -9,8 +9,11 @@ Design guarantees:
 - Pre-checks ONLY `remote="grapheneos"` projects (typically 3 repos, < 1s) via
   `git ls-remote --heads` so android.googlesource.com is never extra-probed
   (avoids AOSP HTTP 429).
-- Distinguishes missing branch (`rc == 0` + empty stdout) from network errors
-  (`rc != 0`, retried 3x then Fail-Closed).
+- Tri-state remote branch probe: distinguishes existing branch (`rc == 0` +
+  non-empty stdout), renamed/deleted branch (`rc == 0` + empty stdout), and
+  transient network error / timeout (retried 3x -> `"unknown"`, falling back to
+  verified direct 40-char SHA fetch with hard `git rev-parse HEAD == revision`
+  assertion instead of failing the whole build on a probe blip).
 - For any project whose upstream branch was renamed/deleted, fetches the EXACT
   pinned 40-char revision SHA via `git fetch --depth=1 --no-tags` (no partial
   clone promisor remote that could fail inside Bazel's offline sandbox),
@@ -24,6 +27,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -33,6 +37,67 @@ from pathlib import Path
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 GRAPHENEOS_REMOTE = "grapheneos"
+GIT_NONINTERACTIVE_ENV = {
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_ASKPASS": "/bin/false",
+    "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
+    "GIT_HTTP_LOW_SPEED_LIMIT": "1000",
+    "GIT_HTTP_LOW_SPEED_TIME": "30",
+}
+
+
+class PermanentSyncError(RuntimeError):
+    """Non-retryable sync integrity error (e.g., verified SHA mismatch)."""
+
+
+def run_bounded(
+    cmd: list[str],
+    *,
+    timeout: int,
+    cwd: str | None = None,
+    capture_output: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Run subprocess in its own process group so timeout kills orphan children (e.g. git-remote-https)."""
+    env = os.environ.copy()
+    env.update(GIT_NONINTERACTIVE_ENV)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE if capture_output else None,
+        stderr=subprocess.PIPE if capture_output else None,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=True,
+    )
+    pgid = proc.pid
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout=stdout or "", stderr=stderr or "")
 
 
 def parse_manifest_remotes(root: ET.Element) -> tuple[dict[str, str], str]:
@@ -62,39 +127,77 @@ def normalize_head_ref(upstream: str) -> str:
     return f"refs/heads/{upstream}"
 
 
-def remote_branch_exists(repo_url: str, head_ref: str) -> bool:
-    """Return True if `head_ref` exists on `repo_url`, False if absent.
+def probe_remote_branch(repo_url: str, head_ref: str) -> str:
+    """Probe whether `head_ref` exists on `repo_url`.
 
-    Retries transient network errors (non-zero exit code) up to 3 times and
-    fails closed rather than misclassifying a network glitch as a missing branch.
+    Returns:
+      - "exists":  rc == 0 and stdout non-empty
+      - "absent":  rc == 0 and stdout empty (upstream branch renamed/deleted)
+      - "unknown": transient network error or TimeoutExpired after 3 attempts
     """
     last_err = ""
     for attempt in range(1, 4):
-        res = subprocess.run(
-            ["git", "ls-remote", "--heads", repo_url, head_ref],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        try:
+            res = run_bounded(
+                ["git", "ls-remote", "--heads", repo_url, head_ref],
+                timeout=45,
+                capture_output=True,
+            )
+        except subprocess.TimeoutExpired:
+            last_err = f"timed out after 45s (attempt {attempt}/3)"
+            print(f"  WARN: git ls-remote {repo_url} ({head_ref}) {last_err}", file=sys.stderr)
+            if attempt < 3:
+                time.sleep(attempt * 3)
+            continue
         if res.returncode == 0:
-            return bool(res.stdout.strip())
-        last_err = res.stderr.strip()
+            return "exists" if res.stdout.strip() else "absent"
+        last_err = res.stderr.strip() or f"rc={res.returncode}"
+        print(f"  WARN: git ls-remote {repo_url} ({head_ref}) failed (attempt {attempt}/3): {last_err}", file=sys.stderr)
         if attempt < 3:
             time.sleep(attempt * 3)
-    raise RuntimeError(f"git ls-remote failed for {repo_url} ({head_ref}): {last_err}")
+    print(
+        f"  WARN: git ls-remote exhausted retries for {repo_url} ({head_ref}): {last_err}; "
+        "treating branch state as unknown (will fall back to verified direct 40-char SHA fetch)",
+        file=sys.stderr,
+    )
+    return "unknown"
+
+
+def remote_branch_exists(repo_url: str, head_ref: str) -> bool:
+    """Compatibility wrapper returning True if branch exists, False if absent; raises on unknown."""
+    state = probe_remote_branch(repo_url, head_ref)
+    if state == "unknown":
+        raise RuntimeError(f"git ls-remote failed for {repo_url} ({head_ref})")
+    return state == "exists"
+
+
+def extract_expected_revisions(manifest_xml: str, required_group: str = "dependencies") -> dict[str, str]:
+    """Return {path: 40-char revision} for all projects in required_group with pinned SHA revisions."""
+    root = ET.fromstring(manifest_xml)
+    expected: dict[str, str] = {}
+    for proj in root.findall("project"):
+        if not project_in_group(proj, required_group):
+            continue
+        rev = proj.attrib.get("revision", "").strip().lower()
+        name = proj.attrib.get("name", "").strip()
+        path = proj.attrib.get("path", name).strip()
+        if path and SHA_RE.match(rev):
+            expected[path] = rev
+    return expected
 
 
 def partition_manifest(
     manifest_xml: str,
-    branch_checker=remote_branch_exists,
+    branch_checker=probe_remote_branch,
     required_group: str = "dependencies",
 ) -> tuple[str, list[dict]]:
     """Return (sanitized_manifest_xml, direct_sha_projects).
 
     Any `remote="grapheneos"` project in `required_group` with a 40-char SHA
-    `revision` whose `upstream` branch no longer exists on the remote is moved
-    to `direct_sha_projects` (preserving all `<linkfile>` and `<copyfile>`
-    children) and removed from `sanitized_manifest_xml`.
+    `revision` whose `upstream` branch is absent OR cannot be probed ("unknown")
+    is moved to `direct_sha_projects` (verified direct SHA fetch with hard
+    `git rev-parse HEAD == revision` assertion, preserving all `<linkfile>` and
+    `<copyfile>` children) and removed from `sanitized_manifest_xml`.
     """
     root = ET.fromstring(manifest_xml)
     remotes, default_remote = parse_manifest_remotes(root)
@@ -119,8 +222,10 @@ def partition_manifest(
         repo_url = fetch_base + name
         head_ref = normalize_head_ref(upstream)
 
-        if branch_checker(repo_url, head_ref):
+        probe_result = branch_checker(repo_url, head_ref)
+        if probe_result is True or probe_result == "exists":
             continue
+        probe_reason = "absent" if probe_result in (False, "absent") else str(probe_result)
 
         linkfiles = [
             {"src": lf.attrib["src"].strip(), "dest": lf.attrib["dest"].strip()}
@@ -138,6 +243,7 @@ def partition_manifest(
             "url": repo_url,
             "revision": rev,
             "missing_upstream": head_ref,
+            "probe_reason": probe_reason,
             "linkfiles": linkfiles,
             "copyfiles": copyfiles,
         })
@@ -211,33 +317,44 @@ def apply_link_and_copy_files(workspace: Path, proj_path: str, linkfiles: list[d
 def fetch_direct_sha_project(workspace: Path, spec: dict) -> None:
     ws_resolved = workspace.resolve()
     dest_dir = ensure_within_workspace(ws_resolved, spec["path"])
+    reason = spec.get("probe_reason", "absent")
+    reason_desc = (
+        f"upstream {spec['missing_upstream']} renamed/deleted on remote"
+        if reason == "absent"
+        else f"upstream {spec['missing_upstream']} probe {reason}; direct verified SHA fallback"
+    )
     print(
         f"=== Direct SHA fetch for {spec['path']} ({spec['name']} @ {spec['revision'][:12]}) "
-        f"[upstream {spec['missing_upstream']} renamed/deleted on remote] ==="
+        f"[{reason_desc}] ==="
     )
     for attempt in range(1, 4):
         if dest_dir.exists() or dest_dir.is_symlink():
             shutil.rmtree(dest_dir) if dest_dir.is_dir() and not dest_dir.is_symlink() else dest_dir.unlink()
         dest_dir.mkdir(parents=True, exist_ok=True)
         try:
-            subprocess.run(["git", "-C", str(dest_dir), "init", "-q"], check=True)
-            subprocess.run(["git", "-C", str(dest_dir), "remote", "add", "origin", spec["url"]], check=True)
-            # Use --depth=1 WITHOUT --filter=blob:none so all blobs of this exact
-            # commit are materialized locally (zero promisor-remote risk inside Bazel sandbox).
-            subprocess.run(
-                ["git", "-C", str(dest_dir), "fetch", "--depth=1", "--no-tags", "origin", spec["revision"]],
-                check=True,
-            )
-            subprocess.run(["git", "-C", str(dest_dir), "checkout", "-q", "FETCH_HEAD"], check=True)
-            actual = subprocess.check_output(
-                ["git", "-C", str(dest_dir), "rev-parse", "HEAD"], text=True
-            ).strip().lower()
+            for cmd, tmo in (
+                (["git", "-C", str(dest_dir), "init", "-q"], 60),
+                (["git", "-C", str(dest_dir), "remote", "add", "origin", spec["url"]], 60),
+                # Use --depth=1 WITHOUT --filter=blob:none so all blobs of this exact
+                # commit are materialized locally (zero promisor-remote risk inside Bazel sandbox).
+                (["git", "-C", str(dest_dir), "fetch", "--depth=1", "--no-tags", "origin", spec["revision"]], 300),
+                (["git", "-C", str(dest_dir), "checkout", "-q", "FETCH_HEAD"], 120),
+            ):
+                res = run_bounded(cmd, timeout=tmo)
+                if res.returncode != 0:
+                    raise RuntimeError(f"Command failed (rc={res.returncode}): {' '.join(cmd)}")
+            rev_res = run_bounded(["git", "-C", str(dest_dir), "rev-parse", "HEAD"], timeout=60, capture_output=True)
+            if rev_res.returncode != 0:
+                raise RuntimeError(f"git rev-parse HEAD failed (rc={rev_res.returncode})")
+            actual = rev_res.stdout.strip().lower()
             if actual != spec["revision"]:
-                raise RuntimeError(
+                raise PermanentSyncError(
                     f"SHA mismatch for {spec['path']}: expected={spec['revision']}, actual={actual}"
                 )
             print(f"  [OK] {spec['path']} HEAD verified: {actual}")
             break
+        except PermanentSyncError:
+            raise
         except Exception as exc:
             if attempt == 3:
                 raise RuntimeError(f"Direct SHA fetch failed for {spec['path']} after 3 attempts: {exc}") from exc
@@ -258,15 +375,18 @@ def main() -> int:
         raise SystemExit(f"ERROR: Missing manifest at {manifest_path}")
 
     manifest_xml = manifest_path.read_text(encoding="utf-8")
+    expected_revisions = extract_expected_revisions(manifest_xml)
     sanitized_xml, direct_projects = partition_manifest(manifest_xml)
 
     if direct_projects:
         print(
-            f"Detected {len(direct_projects)} GrapheneOS project(s) with renamed/deleted upstream branch; "
-            "switching those to verified direct 40-char SHA fetch:"
+            f"Detected {len(direct_projects)} GrapheneOS project(s) needing direct 40-char SHA fetch:"
         )
         for spec in direct_projects:
-            print(f"  - {spec['path']} ({spec['name']} @ {spec['revision']}, missing {spec['missing_upstream']})")
+            print(
+                f"  - {spec['path']} ({spec['name']} @ {spec['revision']}, "
+                f"upstream={spec['missing_upstream']}, reason={spec.get('probe_reason', 'absent')})"
+            )
     else:
         print("All GrapheneOS upstream branches present; using standard repo sync for all projects.")
 
@@ -275,28 +395,53 @@ def main() -> int:
         sanitized_path = tmp_dir / "aosp_manifest.xml"
         sanitized_path.write_text(sanitized_xml, encoding="utf-8")
 
-        subprocess.run(
-            [
-                "repo", "init",
-                "--standalone-manifest",
-                "-u", f"file://{sanitized_path}",
-                "--groups=dependencies",
-                "--partial-clone",
-            ],
-            cwd=str(workspace),
-            check=True,
-        )
+        for attempt in range(1, 4):
+            print(f"=== repo init attempt {attempt} ===")
+            try:
+                init_res = run_bounded(
+                    [
+                        "repo", "init",
+                        "--standalone-manifest",
+                        "-u", f"file://{sanitized_path}",
+                        "--groups=dependencies",
+                        "--partial-clone",
+                    ],
+                    timeout=300,
+                    cwd=str(workspace),
+                )
+                if init_res.returncode == 0:
+                    break
+                err_msg = f"rc={init_res.returncode}"
+            except subprocess.TimeoutExpired:
+                err_msg = "timed out after 300s"
+            if attempt == 3:
+                raise SystemExit(f"ERROR: repo init failed after 3 attempts ({err_msg})")
+            print(f"  WARN: repo init attempt {attempt} failed ({err_msg}); retrying in 15s...", file=sys.stderr)
+            time.sleep(15)
 
         for attempt in range(1, 4):
             print(f"=== repo sync attempt {attempt} (-j4) ===")
-            res = subprocess.run(
-                ["repo", "sync", "-j4", "--current-branch", "--no-tags", "--force-sync", "--no-clone-bundle"],
-                cwd=str(workspace),
-            )
-            if res.returncode == 0:
-                break
+            try:
+                res = run_bounded(
+                    ["repo", "sync", "-j4", "--current-branch", "--no-tags", "--force-sync", "--no-clone-bundle"],
+                    timeout=900,
+                    cwd=str(workspace),
+                )
+                if res.returncode == 0:
+                    break
+                err_msg = f"rc={res.returncode}"
+            except subprocess.TimeoutExpired:
+                err_msg = "timed out after 900s"
             if attempt == 3:
-                raise SystemExit("ERROR: repo sync failed after 3 attempts")
+                raise SystemExit(f"ERROR: repo sync failed after 3 attempts ({err_msg})")
+            repo_meta = workspace / ".repo"
+            if repo_meta.is_dir():
+                for lk in repo_meta.rglob("*.lock"):
+                    try:
+                        lk.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            print(f"  WARN: repo sync attempt {attempt} failed ({err_msg}); retrying in 30s...", file=sys.stderr)
             time.sleep(30)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -308,8 +453,20 @@ def main() -> int:
         p = workspace / req_dir
         if not p.is_dir():
             raise SystemExit(f"ERROR: Expected synced directory missing: {p}")
-        head = subprocess.check_output(["git", "-C", str(p), "rev-parse", "HEAD"], text=True).strip()
-        print(f"{req_dir} HEAD: {head}")
+        rev_res = run_bounded(["git", "-C", str(p), "rev-parse", "HEAD"], timeout=60, capture_output=True)
+        if rev_res.returncode != 0:
+            raise SystemExit(f"ERROR: git rev-parse HEAD failed for {p}")
+        head = rev_res.stdout.strip().lower()
+        want = expected_revisions.get(req_dir)
+        if not want:
+            raise SystemExit(
+                f"ERROR: Missing expected 40-char revision for {req_dir} in aosp_manifest.xml (fail-closed)"
+            )
+        if head != want:
+            raise SystemExit(
+                f"ERROR: Synced {req_dir} HEAD mismatch! expected={want}, actual={head}"
+            )
+        print(f"{req_dir} HEAD verified: {head}")
 
     return 0
 

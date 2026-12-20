@@ -55,15 +55,60 @@ BUILD_AFFECTING_SCRIPTS = (
 TAG_RE = re.compile(r"^[0-9]{10}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 KSU_VERSION_INPUT_RE = re.compile(r"^[0-9]+$")
+RELEASE_TAG_RE = re.compile(
+    r"^muzel-(?P<kernel_tag>[0-9]{10})-ksu-(?P<ksu_ver>[0-9]+)-(?P<scripts>[0-9a-f]{8})$"
+)
+REQUIRED_RELEASE_ASSETS = frozenset(
+    {
+        "Image.lz4",
+        "dtb.img",
+        "dtbo.img",
+        "kernelsu.ko",
+        "ksuinit-aarch64",
+        "signed-modules.tar.zst",
+        "signing_key.x509",
+        "muzel.config",
+        "KSU_SYMBOL_AUDIT.txt",
+        "BUILD_INFO.txt",
+        "SHA256SUMS.txt",
+    }
+)
 
 
 def is_valid_ksu_version(value: str) -> bool:
     return bool(KSU_VERSION_INPUT_RE.fullmatch(value)) and int(value) >= 30000
+
+
 PREBUILT_REV_RE = re.compile(r"(?:^|\b)prebuilt_kernel_rev=([0-9a-f]{40})\b", re.M)
+PREBUILT_MANUAL_RE = re.compile(r"(?:^|\b)prebuilt_kernel_rev=manual\b", re.M)
 KERNEL_TAG_RE = re.compile(r"(?:^|\b)kernel_pixel_tag=([0-9]{10})\b", re.M)
 KERNEL_SHA_RE = re.compile(r"(?:^|\b)kernel_pixel_sha=([0-9a-f]{40})\b", re.M)
 KSU_SHA_RE = re.compile(r"(?:^|\b)ksu_sha=([0-9a-f]{40})\b", re.M)
 KSU_VER_RE = re.compile(r"(?:^|\b)ksu_version=([0-9]+)\b", re.M)
+
+
+def release_assets_complete(rel: dict, min_assets: int = 11) -> bool:
+    """Fail-closed check: require all 11 exact release assets uploaded with non-zero size."""
+    assets = rel.get("assets")
+    if not isinstance(assets, list) or len(assets) < max(min_assets, len(REQUIRED_RELEASE_ASSETS)):
+        return False
+    by_name = {}
+    for item in assets:
+        if isinstance(item, dict) and isinstance(item.get("name"), str):
+            by_name[item["name"]] = item
+    if not REQUIRED_RELEASE_ASSETS.issubset(by_name):
+        return False
+    for name in REQUIRED_RELEASE_ASSETS:
+        asset = by_name[name]
+        if asset.get("state") != "uploaded":
+            return False
+        try:
+            size = int(asset.get("size") or 0)
+        except (TypeError, ValueError):
+            return False
+        if size <= 0:
+            return False
+    return True
 
 
 def http_get(url: str, headers: dict | None = None, allow_404: bool = False):
@@ -222,32 +267,49 @@ def find_reusable_release(
 ) -> dict | None:
     """Check recent published Releases for one matching the exact laguna kernel SHA & build config."""
     if not repo:
+        print("WARN: GITHUB_REPOSITORY is unset; Release reuse lookup is disabled", file=sys.stderr)
         return None
     status, raw = http_get(
-        f"https://api.github.com/repos/{repo}/releases?per_page=15",
+        f"https://api.github.com/repos/{repo}/releases?per_page=50",
         headers=gh_headers(),
         allow_404=True,
     )
     if status != 200 or not raw.strip():
         return None
 
-    for rel in json.loads(raw):
-        if rel.get("draft"):
+    try:
+        releases = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(releases, list):
+        return None
+
+    for rel in releases:
+        if not isinstance(rel, dict):
+            continue
+        if rel.get("draft") or rel.get("prerelease"):
+            continue
+        if not release_assets_complete(rel):
             continue
         rel_tag = str(rel.get("tag_name", "")).strip()
+        m_tag = RELEASE_TAG_RE.fullmatch(rel_tag)
+        if not m_tag:
+            continue
+        if m_tag.group("ksu_ver") != ksu_version or m_tag.group("scripts") != scripts_sha8:
+            continue
         body = str(rel.get("body", "") or "")
         m_rev = PREBUILT_REV_RE.search(body)
         if not m_rev or m_rev.group(1) != prebuilt_kernel_rev:
             continue
-        # Ensure release matches current KernelSU SHA/version & build-script hash (fail-closed if ksu_sha missing)
-        if not rel_tag.endswith(f"-ksu-{ksu_version}-{scripts_sha8}"):
-            continue
         m_ksu = KSU_SHA_RE.search(body)
         if not m_ksu or m_ksu.group(1) != ksu_sha:
             continue
+        m_kv = KSU_VER_RE.search(body)
+        if not m_kv or m_kv.group(1) != ksu_version:
+            continue
         m_kt = KERNEL_TAG_RE.search(body)
         m_ks = KERNEL_SHA_RE.search(body)
-        if m_kt and m_ks:
+        if m_kt and m_ks and m_kt.group(1) == m_tag.group("kernel_tag"):
             return {
                 "release_tag": rel_tag,
                 "kernel_pixel_tag": m_kt.group(1),
@@ -319,8 +381,16 @@ def compute_scripts_sha8(scripts_dir: str) -> str:
     return h.hexdigest()[:8]
 
 
-def release_exists(repo: str, tag: str, expected_ksu_sha: str | None = None) -> bool:
+def release_exists(
+    repo: str,
+    tag: str,
+    expected_ksu_sha: str | None = None,
+    expected_prebuilt_rev: str | None = None,
+    expected_kernel_sha: str | None = None,
+    min_assets: int = 11,
+) -> bool:
     if not repo:
+        print("WARN: GITHUB_REPOSITORY is unset; Release deduplication is disabled", file=sys.stderr)
         return False
     status, raw = http_get(
         f"https://api.github.com/repos/{repo}/releases/tags/{tag}",
@@ -329,13 +399,38 @@ def release_exists(repo: str, tag: str, expected_ksu_sha: str | None = None) -> 
     )
     if status != 200:
         return False
-    if expected_ksu_sha:
-        try:
-            body = str(json.loads(raw).get("body", "") or "")
-        except Exception:
+    try:
+        rel = json.loads(raw)
+        if not isinstance(rel, dict):
             return False
+        body = str(rel.get("body", "") or "")
+    except Exception:
+        return False
+    if rel.get("draft") or rel.get("prerelease"):
+        return False
+    if str(rel.get("tag_name") or "").strip() != tag:
+        return False
+    if not release_assets_complete(rel, min_assets=min_assets):
+        return False
+    if expected_ksu_sha:
         m_ksu = KSU_SHA_RE.search(body)
         if not m_ksu or m_ksu.group(1) != expected_ksu_sha:
+            return False
+    if expected_prebuilt_rev is not None:
+        if expected_prebuilt_rev == "manual":
+            if not PREBUILT_MANUAL_RE.search(body):
+                return False
+        elif SHA_RE.match(expected_prebuilt_rev):
+            m_rev = PREBUILT_REV_RE.search(body)
+            if not m_rev or m_rev.group(1) != expected_prebuilt_rev:
+                return False
+        else:
+            return False
+    if expected_kernel_sha is not None:
+        if not SHA_RE.match(expected_kernel_sha):
+            return False
+        m_ks = KERNEL_SHA_RE.search(body)
+        if not m_ks or m_ks.group(1) != expected_kernel_sha:
             return False
     return True
 
@@ -376,9 +471,9 @@ def main() -> int:
         if force_build:
             should_build = True
             reason = "force_build=true requested"
-        elif release_exists(repo, release_tag, ksu_sha):
+        elif release_exists(repo, release_tag, ksu_sha, prebuilt_kernel_rev, kernel_pixel_sha):
             should_build = False
-            reason = f"GitHub Release {release_tag} already exists (ksu_sha verified)"
+            reason = f"GitHub Release {release_tag} already exists (metadata & assets verified)"
         else:
             should_build = True
             reason = f"manual target {release_tag}"
@@ -398,9 +493,9 @@ def main() -> int:
             if force_build:
                 should_build = True
                 reason = "force_build=true requested"
-            elif release_exists(repo, release_tag, ksu_sha):
+            elif release_exists(repo, release_tag, ksu_sha, prebuilt_kernel_rev, kernel_pixel_sha):
                 should_build = False
-                reason = f"GitHub Release {release_tag} already exists (ksu_sha verified)"
+                reason = f"GitHub Release {release_tag} already exists (metadata & assets verified)"
             else:
                 should_build = True
                 reason = f"new target {release_tag} (frankel-stable={frankel_stable})"
@@ -427,7 +522,7 @@ def main() -> int:
                 if force_build:
                     should_build = True
                     reason = f"force_build=true requested ({kernel_source_mode})"
-                elif release_exists(repo, release_tag, ksu_sha):
+                elif release_exists(repo, release_tag, ksu_sha, prebuilt_kernel_rev, kernel_pixel_sha):
                     should_build = False
                     reason = (
                         f"userland-only GrapheneOS stable update ({frankel_stable}); "

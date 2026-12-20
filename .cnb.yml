@@ -3,13 +3,13 @@
 # 门控：本文件顶层只有 "**"，其下只定义 api_trigger_* 与 web_trigger_* 手动事件；
 # 不配置任何自动触发事件键，只暴露 API / 页面手动触发入口。
 #
-# 配额形态：
-#   * api_trigger_build_devpool / api_trigger_build_devpool_kernel_x86
-#       —— 16 核 + services: [vscode]，消耗 1600h 开发池；
-#   * api_trigger_build_cipool / api_trigger_build_cipool_kernel_x86
-#       —— 16 核、无 vscode，消耗 160h 构建池；
-#   * web_trigger_build / web_trigger_build_kernel_x86
-#       —— 页面手动触发，无 vscode，与构建池同形态。
+# 配额形态（方案一：CNB 极速验证 + GitHub Actions 唯一 SLSA 正式发版）：
+#   * api_trigger_build_devpool（ARM64 16 核）/ api_trigger_build_devpool_kernel_x86（AMD64 64 核/128G）
+#       —— 含 services: [vscode]，消耗 1600h 开发池，跑完即停即删；
+#   * api_trigger_build_cipool（ARM64 16 核）/ api_trigger_build_cipool_kernel_x86（AMD64 16 核）
+#       —— 无 vscode，消耗 160h 构建池（内核保底 16 核防 160h 池被瞬间耗尽）；
+#   * web_trigger_build（ARM64 16 核）/ web_trigger_build_kernel_x86（AMD64 64 核/128G）
+#       —— 页面手动触发，无 vscode。
 #
 # 任务隔离：CNB 不同 stage 之间仅共享 /workspace。每个 Pipeline 只设 2 个业务 stage：
 #   1) stage-build-and-verify   自包含完成工具安装、ci-lint 全量检查或完整 Kleaf 构建与产物校验；
@@ -238,6 +238,7 @@
             fi
             git config --global --add safe.directory /workspace || true
             git checkout -- . && git clean -fd && git clean -fdX
+            rm -rf /tmp/build
             if [ -n "$(git status --porcelain)" ]; then
               echo "错误：/workspace 仍有未提交改动，git-backup 会膨胀：" >&2
               git status --porcelain >&2
@@ -459,6 +460,7 @@
             fi
             git config --global --add safe.directory /workspace || true
             git checkout -- . && git clean -fd && git clean -fdX
+            rm -rf /tmp/build
             if [ -n "$(git status --porcelain)" ]; then
               echo "错误：/workspace 仍有未提交改动，git-backup 会膨胀：" >&2
               git status --porcelain >&2
@@ -471,11 +473,11 @@
   #   * scripts/build_ksuinit.sh 依赖 Google 官方 Android NDK r27-r29，而 NDK 官方仅发布
   #     linux-x86_64 压缩包（android-ndk-r27c-linux.zip），ARM64 容器无法原生执行。
   # 因此完整内核构建固定在 x86_64 runner 上显式执行，lint 仍优先 ARM64。
-  # 1600h 开发池：x86_64 16 核 + vscode，完整 Kleaf + KernelSU 构建与产物校验
+  # 1600h 开发池：x86_64 64 核/128G + vscode，完整 Kleaf + KernelSU 极速验证构建
   api_trigger_build_devpool_kernel_x86:
     - name: pixel10-kernel-x86-devpool
       runner:
-        cpus: 16
+        cpus: 64
         tags: cnb:arch:amd64
       services:
         - vscode
@@ -491,8 +493,12 @@
         RUNNER_TEMP: /tmp/build
         GITHUB_OUTPUT: /tmp/build/github_output
         GITHUB_STEP_SUMMARY: /tmp/build/github_step_summary.md
+        GITHUB_REPOSITORY: "Jay-Void-BA/pixel10-gos-2b-kernel"
         SCRIPTS_DIR: /workspace/scripts
         RUST_TOOLCHAIN: "1.100.1"
+        BAZEL_JOBS: "24"
+        CARGO_BUILD_JOBS: "8"
+        ZSTD_NBTHREADS: "8"
         INPUT_KERNEL_TAG: ""
         INPUT_KERNEL_SHA: ""
         INPUT_KSU_SHA: "fdd2012b811825045f757d6dc502707558f140f7"
@@ -514,6 +520,39 @@
             export PATH="/tmp/build/cargo/bin:$PATH"
             export RUNNER_TEMP=/tmp/build
             export RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.100.1}"
+            export BAZEL_JOBS="${BAZEL_JOBS:-16}"
+            export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
+            export ZSTD_NBTHREADS="${ZSTD_NBTHREADS:-8}"
+            cleanup_build_env() {
+              rc=$?
+              trap - EXIT
+              trap '' TERM INT
+              if [ -x "/tmp/build/work/kernel_pixel/tools/bazel" ]; then
+                (cd /tmp/build/work/kernel_pixel && ./tools/bazel shutdown) || true
+              fi
+              find /tmp/build -name 'signing_key.pem' -delete 2>/dev/null || true
+              rm -rf /tmp/build/work /tmp/build/prebuilt /tmp/build/tmp /tmp/build/artifacts /tmp/build/cargo/registry /tmp/build/cargo/git /tmp/build/pycache /tmp/build/cache /tmp/build/bazelisk || true
+              exit "$rc"
+            }
+            trap cleanup_build_env EXIT
+            trap 'exit 143' TERM
+            trap 'exit 130' INT
+            echo "== 0. 64C/16C 构建资源与 /tmp 空间预检 =="
+            nproc || true
+            free -h || true
+            df -h /tmp || true
+            mount | grep ' /tmp ' || true
+            TMP_AVAIL_KB="$(df -Pk /tmp | awk 'NR==2 {print $4}')"
+            case "$TMP_AVAIL_KB" in
+              ''|*[!0-9]*)
+                echo "ERROR: 无法解析 /tmp 可用空间（TMP_AVAIL_KB=${TMP_AVAIL_KB:-<empty>}），中止构建" >&2
+                exit 1
+                ;;
+            esac
+            if [ "$TMP_AVAIL_KB" -lt 36700160 ]; then
+              echo "ERROR: /tmp 可用空间不足 35 GiB（当前 ${TMP_AVAIL_KB} KiB），中止构建防止爆盘/OOM" >&2
+              exit 1
+            fi
             git config --global --add safe.directory /workspace || true
             git config --global user.name "Kernel Builder"
             git config --global user.email "builder@localhost"
@@ -580,6 +619,7 @@
             rm -f "$OUT"
             export GITHUB_OUTPUT="$OUT"
             export GITHUB_STEP_SUMMARY=/tmp/build/github_step_summary.md
+            export GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-Jay-Void-BA/pixel10-gos-2b-kernel}"
             export SCRIPTS_DIR=/workspace/scripts
             export INPUT_KERNEL_TAG="${INPUT_KERNEL_TAG:-}"
             export INPUT_KERNEL_SHA="${INPUT_KERNEL_SHA:-}"
@@ -705,9 +745,16 @@
             /workspace/scripts/integrate_ksu.sh "$KERNEL_DIR" "$PREBUILT/ksu_src" "$KSU_VERSION"
             rm -rf "$PREBUILT/ksu_src"
 
-            echo "== 11. Kleaf 构建 muzel 6.18 内核与已签名模块 =="
+            echo "== 11. Kleaf 构建 muzel 6.18 内核与已签名模块（受控并发 BAZEL_JOBS=${BAZEL_JOBS} + 内存上限 65%）=="
             cd "$KERNEL_DIR"
-            ./build_muzel.sh --repo_manifest="${PWD}:${PWD}/aosp_manifest.xml" --notrim --nokmi_symbol_list_strict_mode --nokmi_symbol_list_violations_check
+            ./build_muzel.sh \
+              --repo_manifest="${PWD}:${PWD}/aosp_manifest.xml" \
+              --jobs="${BAZEL_JOBS}" \
+              '--local_ram_resources=HOST_RAM*.65' \
+              --notrim \
+              --nokmi_symbol_list_strict_mode \
+              --nokmi_symbol_list_violations_check
+            "${KERNEL_DIR}/tools/bazel" shutdown || true
             df -h
 
             echo "== 12. 校验产物、SHA-256 与零私钥扩展名 =="
@@ -718,12 +765,12 @@
             /workspace/scripts/verify_and_package.sh "$KERNEL_DIR" /tmp/build/artifacts "$KSU_VERSION" "$PREBUILT/ksuinit-aarch64"
             cd /tmp/build/artifacts
             sha256sum -c SHA256SUMS.txt
-            if find . \( -name '*.pem' -o -name '*.key' -o -name '*.pk8' -o -name '*.p12' -o -name '*.jks' -o -name '*.keystore' \) -print -quit | grep -q .; then
+            if [ -n "$(find . \( -name '*.pem' -o -name '*.key' -o -name '*.pk8' -o -name '*.p12' -o -name '*.jks' -o -name '*.keystore' \) -print -quit)" ]; then
               echo "ERROR: 打包产物中发现私钥扩展名文件" >&2
               exit 1
             fi
             ls -lh
-            echo "stage-build-and-verify 完成：产物位于 /tmp/build/artifacts"
+            echo "stage-build-and-verify 完成：产物已校验（退出前将自动清理 /tmp/build）"
         - name: stage-workspace-hygiene
           script: |
             set -eu
@@ -735,6 +782,7 @@
             fi
             git config --global --add safe.directory /workspace || true
             git checkout -- . && git clean -fd && git clean -fdX
+            rm -rf /tmp/build
             if [ -n "$(git status --porcelain)" ]; then
               echo "错误：/workspace 仍有未提交改动，git-backup 会膨胀：" >&2
               git status --porcelain >&2
@@ -759,8 +807,12 @@
         RUNNER_TEMP: /tmp/build
         GITHUB_OUTPUT: /tmp/build/github_output
         GITHUB_STEP_SUMMARY: /tmp/build/github_step_summary.md
+        GITHUB_REPOSITORY: "Jay-Void-BA/pixel10-gos-2b-kernel"
         SCRIPTS_DIR: /workspace/scripts
         RUST_TOOLCHAIN: "1.100.1"
+        BAZEL_JOBS: "12"
+        CARGO_BUILD_JOBS: "8"
+        ZSTD_NBTHREADS: "8"
         INPUT_KERNEL_TAG: ""
         INPUT_KERNEL_SHA: ""
         INPUT_KSU_SHA: "fdd2012b811825045f757d6dc502707558f140f7"
@@ -782,6 +834,39 @@
             export PATH="/tmp/build/cargo/bin:$PATH"
             export RUNNER_TEMP=/tmp/build
             export RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.100.1}"
+            export BAZEL_JOBS="${BAZEL_JOBS:-16}"
+            export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
+            export ZSTD_NBTHREADS="${ZSTD_NBTHREADS:-8}"
+            cleanup_build_env() {
+              rc=$?
+              trap - EXIT
+              trap '' TERM INT
+              if [ -x "/tmp/build/work/kernel_pixel/tools/bazel" ]; then
+                (cd /tmp/build/work/kernel_pixel && ./tools/bazel shutdown) || true
+              fi
+              find /tmp/build -name 'signing_key.pem' -delete 2>/dev/null || true
+              rm -rf /tmp/build/work /tmp/build/prebuilt /tmp/build/tmp /tmp/build/artifacts /tmp/build/cargo/registry /tmp/build/cargo/git /tmp/build/pycache /tmp/build/cache /tmp/build/bazelisk || true
+              exit "$rc"
+            }
+            trap cleanup_build_env EXIT
+            trap 'exit 143' TERM
+            trap 'exit 130' INT
+            echo "== 0. 64C/16C 构建资源与 /tmp 空间预检 =="
+            nproc || true
+            free -h || true
+            df -h /tmp || true
+            mount | grep ' /tmp ' || true
+            TMP_AVAIL_KB="$(df -Pk /tmp | awk 'NR==2 {print $4}')"
+            case "$TMP_AVAIL_KB" in
+              ''|*[!0-9]*)
+                echo "ERROR: 无法解析 /tmp 可用空间（TMP_AVAIL_KB=${TMP_AVAIL_KB:-<empty>}），中止构建" >&2
+                exit 1
+                ;;
+            esac
+            if [ "$TMP_AVAIL_KB" -lt 36700160 ]; then
+              echo "ERROR: /tmp 可用空间不足 35 GiB（当前 ${TMP_AVAIL_KB} KiB），中止构建防止爆盘/OOM" >&2
+              exit 1
+            fi
             git config --global --add safe.directory /workspace || true
             git config --global user.name "Kernel Builder"
             git config --global user.email "builder@localhost"
@@ -848,6 +933,7 @@
             rm -f "$OUT"
             export GITHUB_OUTPUT="$OUT"
             export GITHUB_STEP_SUMMARY=/tmp/build/github_step_summary.md
+            export GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-Jay-Void-BA/pixel10-gos-2b-kernel}"
             export SCRIPTS_DIR=/workspace/scripts
             export INPUT_KERNEL_TAG="${INPUT_KERNEL_TAG:-}"
             export INPUT_KERNEL_SHA="${INPUT_KERNEL_SHA:-}"
@@ -973,9 +1059,16 @@
             /workspace/scripts/integrate_ksu.sh "$KERNEL_DIR" "$PREBUILT/ksu_src" "$KSU_VERSION"
             rm -rf "$PREBUILT/ksu_src"
 
-            echo "== 11. Kleaf 构建 muzel 6.18 内核与已签名模块 =="
+            echo "== 11. Kleaf 构建 muzel 6.18 内核与已签名模块（受控并发 BAZEL_JOBS=${BAZEL_JOBS} + 内存上限 65%）=="
             cd "$KERNEL_DIR"
-            ./build_muzel.sh --repo_manifest="${PWD}:${PWD}/aosp_manifest.xml" --notrim --nokmi_symbol_list_strict_mode --nokmi_symbol_list_violations_check
+            ./build_muzel.sh \
+              --repo_manifest="${PWD}:${PWD}/aosp_manifest.xml" \
+              --jobs="${BAZEL_JOBS}" \
+              '--local_ram_resources=HOST_RAM*.65' \
+              --notrim \
+              --nokmi_symbol_list_strict_mode \
+              --nokmi_symbol_list_violations_check
+            "${KERNEL_DIR}/tools/bazel" shutdown || true
             df -h
 
             echo "== 12. 校验产物、SHA-256 与零私钥扩展名 =="
@@ -986,12 +1079,12 @@
             /workspace/scripts/verify_and_package.sh "$KERNEL_DIR" /tmp/build/artifacts "$KSU_VERSION" "$PREBUILT/ksuinit-aarch64"
             cd /tmp/build/artifacts
             sha256sum -c SHA256SUMS.txt
-            if find . \( -name '*.pem' -o -name '*.key' -o -name '*.pk8' -o -name '*.p12' -o -name '*.jks' -o -name '*.keystore' \) -print -quit | grep -q .; then
+            if [ -n "$(find . \( -name '*.pem' -o -name '*.key' -o -name '*.pk8' -o -name '*.p12' -o -name '*.jks' -o -name '*.keystore' \) -print -quit)" ]; then
               echo "ERROR: 打包产物中发现私钥扩展名文件" >&2
               exit 1
             fi
             ls -lh
-            echo "stage-build-and-verify 完成：产物位于 /tmp/build/artifacts"
+            echo "stage-build-and-verify 完成：产物已校验（退出前将自动清理 /tmp/build）"
         - name: stage-workspace-hygiene
           script: |
             set -eu
@@ -1003,6 +1096,7 @@
             fi
             git config --global --add safe.directory /workspace || true
             git checkout -- . && git clean -fd && git clean -fdX
+            rm -rf /tmp/build
             if [ -n "$(git status --porcelain)" ]; then
               echo "错误：/workspace 仍有未提交改动，git-backup 会膨胀：" >&2
               git status --porcelain >&2
@@ -1224,17 +1318,18 @@
             fi
             git config --global --add safe.directory /workspace || true
             git checkout -- . && git clean -fd && git clean -fdX
+            rm -rf /tmp/build
             if [ -n "$(git status --porcelain)" ]; then
               echo "错误：/workspace 仍有未提交改动，git-backup 会膨胀：" >&2
               git status --porcelain >&2
               exit 1
             fi
             echo "workspace 干净：git status --porcelain 为空"
-  # 页面手动触发：x86_64 16 核、无 vscode，完整内核构建（降级依据见上方注释）
+  # 页面手动触发：x86_64 64 核/128G、无 vscode，完整内核极速验证构建
   web_trigger_build_kernel_x86:
     - name: pixel10-kernel-x86-web
       runner:
-        cpus: 16
+        cpus: 64
         tags: cnb:arch:amd64
       docker:
         image: ubuntu:24.04
@@ -1248,8 +1343,12 @@
         RUNNER_TEMP: /tmp/build
         GITHUB_OUTPUT: /tmp/build/github_output
         GITHUB_STEP_SUMMARY: /tmp/build/github_step_summary.md
+        GITHUB_REPOSITORY: "Jay-Void-BA/pixel10-gos-2b-kernel"
         SCRIPTS_DIR: /workspace/scripts
         RUST_TOOLCHAIN: "1.100.1"
+        BAZEL_JOBS: "24"
+        CARGO_BUILD_JOBS: "8"
+        ZSTD_NBTHREADS: "8"
         INPUT_KERNEL_TAG: ""
         INPUT_KERNEL_SHA: ""
         INPUT_KSU_SHA: "fdd2012b811825045f757d6dc502707558f140f7"
@@ -1271,6 +1370,39 @@
             export PATH="/tmp/build/cargo/bin:$PATH"
             export RUNNER_TEMP=/tmp/build
             export RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.100.1}"
+            export BAZEL_JOBS="${BAZEL_JOBS:-16}"
+            export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
+            export ZSTD_NBTHREADS="${ZSTD_NBTHREADS:-8}"
+            cleanup_build_env() {
+              rc=$?
+              trap - EXIT
+              trap '' TERM INT
+              if [ -x "/tmp/build/work/kernel_pixel/tools/bazel" ]; then
+                (cd /tmp/build/work/kernel_pixel && ./tools/bazel shutdown) || true
+              fi
+              find /tmp/build -name 'signing_key.pem' -delete 2>/dev/null || true
+              rm -rf /tmp/build/work /tmp/build/prebuilt /tmp/build/tmp /tmp/build/artifacts /tmp/build/cargo/registry /tmp/build/cargo/git /tmp/build/pycache /tmp/build/cache /tmp/build/bazelisk || true
+              exit "$rc"
+            }
+            trap cleanup_build_env EXIT
+            trap 'exit 143' TERM
+            trap 'exit 130' INT
+            echo "== 0. 64C/16C 构建资源与 /tmp 空间预检 =="
+            nproc || true
+            free -h || true
+            df -h /tmp || true
+            mount | grep ' /tmp ' || true
+            TMP_AVAIL_KB="$(df -Pk /tmp | awk 'NR==2 {print $4}')"
+            case "$TMP_AVAIL_KB" in
+              ''|*[!0-9]*)
+                echo "ERROR: 无法解析 /tmp 可用空间（TMP_AVAIL_KB=${TMP_AVAIL_KB:-<empty>}），中止构建" >&2
+                exit 1
+                ;;
+            esac
+            if [ "$TMP_AVAIL_KB" -lt 36700160 ]; then
+              echo "ERROR: /tmp 可用空间不足 35 GiB（当前 ${TMP_AVAIL_KB} KiB），中止构建防止爆盘/OOM" >&2
+              exit 1
+            fi
             git config --global --add safe.directory /workspace || true
             git config --global user.name "Kernel Builder"
             git config --global user.email "builder@localhost"
@@ -1337,6 +1469,7 @@
             rm -f "$OUT"
             export GITHUB_OUTPUT="$OUT"
             export GITHUB_STEP_SUMMARY=/tmp/build/github_step_summary.md
+            export GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-Jay-Void-BA/pixel10-gos-2b-kernel}"
             export SCRIPTS_DIR=/workspace/scripts
             export INPUT_KERNEL_TAG="${INPUT_KERNEL_TAG:-}"
             export INPUT_KERNEL_SHA="${INPUT_KERNEL_SHA:-}"
@@ -1462,9 +1595,16 @@
             /workspace/scripts/integrate_ksu.sh "$KERNEL_DIR" "$PREBUILT/ksu_src" "$KSU_VERSION"
             rm -rf "$PREBUILT/ksu_src"
 
-            echo "== 11. Kleaf 构建 muzel 6.18 内核与已签名模块 =="
+            echo "== 11. Kleaf 构建 muzel 6.18 内核与已签名模块（受控并发 BAZEL_JOBS=${BAZEL_JOBS} + 内存上限 65%）=="
             cd "$KERNEL_DIR"
-            ./build_muzel.sh --repo_manifest="${PWD}:${PWD}/aosp_manifest.xml" --notrim --nokmi_symbol_list_strict_mode --nokmi_symbol_list_violations_check
+            ./build_muzel.sh \
+              --repo_manifest="${PWD}:${PWD}/aosp_manifest.xml" \
+              --jobs="${BAZEL_JOBS}" \
+              '--local_ram_resources=HOST_RAM*.65' \
+              --notrim \
+              --nokmi_symbol_list_strict_mode \
+              --nokmi_symbol_list_violations_check
+            "${KERNEL_DIR}/tools/bazel" shutdown || true
             df -h
 
             echo "== 12. 校验产物、SHA-256 与零私钥扩展名 =="
@@ -1475,12 +1615,12 @@
             /workspace/scripts/verify_and_package.sh "$KERNEL_DIR" /tmp/build/artifacts "$KSU_VERSION" "$PREBUILT/ksuinit-aarch64"
             cd /tmp/build/artifacts
             sha256sum -c SHA256SUMS.txt
-            if find . \( -name '*.pem' -o -name '*.key' -o -name '*.pk8' -o -name '*.p12' -o -name '*.jks' -o -name '*.keystore' \) -print -quit | grep -q .; then
+            if [ -n "$(find . \( -name '*.pem' -o -name '*.key' -o -name '*.pk8' -o -name '*.p12' -o -name '*.jks' -o -name '*.keystore' \) -print -quit)" ]; then
               echo "ERROR: 打包产物中发现私钥扩展名文件" >&2
               exit 1
             fi
             ls -lh
-            echo "stage-build-and-verify 完成：产物位于 /tmp/build/artifacts"
+            echo "stage-build-and-verify 完成：产物已校验（退出前将自动清理 /tmp/build）"
         - name: stage-workspace-hygiene
           script: |
             set -eu
@@ -1492,6 +1632,7 @@
             fi
             git config --global --add safe.directory /workspace || true
             git checkout -- . && git clean -fd && git clean -fdX
+            rm -rf /tmp/build
             if [ -n "$(git status --porcelain)" ]; then
               echo "错误：/workspace 仍有未提交改动，git-backup 会膨胀：" >&2
               git status --porcelain >&2

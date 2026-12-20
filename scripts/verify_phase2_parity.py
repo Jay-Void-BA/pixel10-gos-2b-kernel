@@ -29,6 +29,36 @@ from typing import Callable
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 RELEASE_RE = re.compile(rb"Linux version (6\.\d+[^\s\x00]+)")
+RELEASE_GIT_COMMIT_RE = re.compile(r"-g[0-9a-f]{7,40}(?=-|$)")
+
+# All 23 Google hardware-signed ARB firmware partitions on Pixel 10 (frankel / muzel)
+ARB_FIRMWARE_23_PARTITIONS = frozenset(
+    {
+        "abl",
+        "bl31",
+        "cap",
+        "cpm",
+        "dbc",
+        "dbl",
+        "dram_init_0",
+        "dram_init_1",
+        "dram_init_2",
+        "dram_init_3",
+        "dram_init_4",
+        "dram_init_5",
+        "dram_init_6",
+        "dram_init_7",
+        "dram_init_8",
+        "dram_init_9",
+        "dram_phy",
+        "gc",
+        "gdmc",
+        "gsa_bl1",
+        "gsa_fw",
+        "modem",
+        "tzsw",
+    }
+)
 
 # Allowed modified partitions in signed OTAs (all 23 Google hardware-ARB firmware
 # partitions + 4 untouched AVB partitions MUST remain 100% bit-for-bit identical)
@@ -102,7 +132,7 @@ def verify_parity(
 
     bi = parse_build_info(ci_path)
 
-    # 1. Compare stock kernel release vs CI kernel_release (stripping -dirty)
+    # 1. Extract stock & CI kernel releases and verify BUILD_INFO consistency
     orig_raw = decompress_fn(orig_kernel)
     ci_raw = decompress_fn(ci_path / "Image.lz4")
     m_orig = RELEASE_RE.search(orig_raw)
@@ -111,8 +141,6 @@ def verify_parity(
         raise RuntimeError("Could not extract Linux 6.x release string from official or CI Image.lz4")
     orig_rel = m_orig.group(1).decode("utf-8", "replace")
     ci_rel = m_ci.group(1).decode("utf-8", "replace")
-    if ci_rel.replace("-dirty", "") != orig_rel:
-        raise RuntimeError(f"Kernel release mismatch! official={orig_rel} vs ci={ci_rel}")
     bi_rel = bi.get("kernel_release", "").strip()
     if bi_rel and bi_rel != "unknown" and bi_rel != ci_rel:
         raise RuntimeError(
@@ -171,10 +199,35 @@ def verify_parity(
             f"({h_ci_dtb[:16]}...)! This indicates device-tree blob mismatch between OTA and CI artifacts."
         )
 
+    # 5. Enforce kernel release match: exact match by default; allow an upstream
+    #    kernel_common git-hash rebase (e.g. GrapheneOS 2026121600 gbe612a641401 vs
+    #    gdd9e9d4ad39b) ONLY when normalized 6.x.y-android*-<N>-g<SHA>-<suffix> is
+    #    identical (exactly one -g<hex> token, -dirty permitted ONLY immediately after
+    #    -g<hex>) AND official_image_lz4_sha256 + dtbo + dtb all verified bit-for-bit.
+    ci_rel_clean = re.sub(r"(-g[0-9a-f]{7,40})-dirty(?=-|$)", r"\1", ci_rel, count=1)
+    ci_dirty = ci_rel_clean != ci_rel
+    common_commit_rebased = False
+    if ci_rel_clean != orig_rel:
+        orig_g = RELEASE_GIT_COMMIT_RE.findall(orig_rel)
+        ci_g = RELEASE_GIT_COMMIT_RE.findall(ci_rel_clean)
+        norm_orig = RELEASE_GIT_COMMIT_RE.sub("-g<SHA>", orig_rel, count=1)
+        norm_ci = RELEASE_GIT_COMMIT_RE.sub("-g<SHA>", ci_rel_clean, count=1)
+        if (
+            official_image_verified
+            and len(orig_g) == 1
+            and len(ci_g) == 1
+            and norm_orig == norm_ci
+        ):
+            common_commit_rebased = True
+        else:
+            raise RuntimeError(f"Kernel release mismatch! official={orig_rel} vs ci={ci_rel}")
+
     return {
         "orig_rel": orig_rel,
         "ci_rel": ci_rel,
+        "ci_dirty": ci_dirty,
         "official_image_verified": official_image_verified,
+        "common_commit_rebased": common_commit_rebased,
         "orig_image_sha256": h_orig_img,
         "dtbo_sha256": h_orig_dtbo,
         "dtb_sha256": h_orig_dtb,
@@ -293,6 +346,8 @@ def parse_ota_payload_manifest(ota_zip_path: str | Path) -> dict:
     max_timestamp = None
     security_patch_level = None
     partitions: dict[str, tuple[int, str, int]] = {}
+    old_info_partitions: set[str] = set()
+    op_counts: dict[str, int] = {}
     groups: dict[str, tuple[int, list[str]]] = {}
 
     for fno, wt, val in _pb_fields(manifest_bytes):
@@ -305,20 +360,29 @@ def parse_ota_payload_manifest(ota_zip_path: str | Path) -> dict:
             psize = None
             phash = None
             est_cow = 0
+            has_old_info = False
+            ops = 0
             for pf, pwt, pval in _pb_fields(val):
                 if pf == 1 and pwt == 2:
                     pname = pval.decode("utf-8", "replace")
+                elif pf == 6 and pwt == 2:
+                    has_old_info = True
                 elif pf == 7 and pwt == 2:
                     for nf, nwt, nval in _pb_fields(pval):
                         if nf == 1 and nwt == 0:
                             psize = int(nval)
                         elif nf == 2 and nwt == 2:
                             phash = nval.hex()
+                elif pf == 8 and pwt == 2:
+                    ops += 1
                 elif pf == 19 and pwt == 0:
                     est_cow = int(pval)
             if pname is None or psize is None or phash is None:
                 raise RuntimeError(f"Incomplete PartitionUpdate entry in {path}: {pname!r}")
             partitions[pname] = (psize, phash, est_cow)
+            if has_old_info:
+                old_info_partitions.add(pname)
+            op_counts[pname] = ops
         elif fno == 15 and wt == 2:
             for gf, gwt, gval in _pb_fields(val):
                 if gf == 1 and gwt == 2:
@@ -341,6 +405,8 @@ def parse_ota_payload_manifest(ota_zip_path: str | Path) -> dict:
         "max_timestamp": max_timestamp,
         "security_patch_level": security_patch_level,
         "partitions": partitions,
+        "old_info_partitions": old_info_partitions,
+        "op_counts": op_counts,
         "groups": groups,
     }
 
@@ -394,13 +460,63 @@ def audit_payload_manifest_pair(
             f"(hardware-ARB firmware or non-target AVB): {unexpected}!"
         )
 
+    # Explicitly assert all 23 Google hardware-ARB firmware partitions are present & untouched
+    missing_arb = sorted(ARB_FIRMWARE_23_PARTITIONS - set(orig_parts.keys()))
+    if missing_arb:
+        raise RuntimeError(
+            f"ERROR: {label} OTA missing expected Pixel 10 hardware-ARB firmware partition(s): {missing_arb}!"
+        )
+    changed_arb = sorted(ARB_FIRMWARE_23_PARTITIONS & set(changed))
+    if changed_arb:
+        raise RuntimeError(
+            f"ERROR: {label} modified Pixel 10 hardware-ARB firmware partition(s): {changed_arb}!"
+        )
+
+    # Reject injected delta old_partition_info (field 6) mismatch
+    orig_old_info = set(orig_m.get("old_info_partitions", set()))
+    signed_old_info = set(signed_m.get("old_info_partitions", set()))
+    if signed_old_info != orig_old_info:
+        raise RuntimeError(
+            f"ERROR: {label} payload old_partition_info mismatch! "
+            f"signed={sorted(signed_old_info)} != official={sorted(orig_old_info)}"
+        )
+
+    # Reject empty operations list on any non-zero-size partition
+    signed_ops = signed_m.get("op_counts")
+    if isinstance(signed_ops, dict):
+        zero_op_parts = [
+            pname
+            for pname, (ssize, _, _) in sorted(signed_parts.items())
+            if ssize > 0 and int(signed_ops.get(pname, 0)) <= 0
+        ]
+        if zero_op_parts:
+            raise RuntimeError(
+                f"ERROR: {label} payload has 0 InstallOperations on non-zero partition(s): {zero_op_parts}"
+            )
+
+    # Assert dynamic partition group definitions match official OTA (member order-insensitive) before verifying capacity
+    orig_groups = orig_m.get("groups", {})
+    signed_groups = signed_m.get("groups", {})
+    norm_orig_groups = {k: (sz, sorted(ms)) for k, (sz, ms) in orig_groups.items()}
+    norm_signed_groups = {k: (sz, sorted(ms)) for k, (sz, ms) in signed_groups.items()}
+    if norm_signed_groups != norm_orig_groups:
+        raise RuntimeError(
+            f"ERROR: {label} dynamic partition group definition drifted! "
+            f"signed={signed_groups} != official={orig_groups}"
+        )
+
     # Verify super dynamic partition group capacity (members + estimated VAB COW)
     group_margins: dict[str, int] = {}
-    for gname, (gsize, members) in signed_m.get("groups", {}).items():
+    for gname, (gsize, members) in signed_groups.items():
         if gsize <= 0 or not members:
             continue
-        used = sum(signed_parts[m][0] for m in members if m in signed_parts)
-        cow = sum(signed_parts[m][2] for m in members if m in signed_parts)
+        missing_members = [m for m in members if m not in signed_parts]
+        if missing_members:
+            raise RuntimeError(
+                f"ERROR: {label} dynamic group {gname} references missing partition(s): {missing_members}"
+            )
+        used = sum(signed_parts[m][0] for m in members)
+        cow = sum(signed_parts[m][2] for m in members)
         total = used + cow
         if total > gsize:
             raise RuntimeError(
@@ -465,7 +581,13 @@ def main(argv: list[str]) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    print(f"  [OK] Kernel release base match: official={res['orig_rel']} <-> ci={res['ci_rel']}")
+    if res["common_commit_rebased"]:
+        print(
+            f"  [OK] Kernel release series/ABI match with verified upstream common commit rebase: "
+            f"official={res['orig_rel']} <-> ci={res['ci_rel']}"
+        )
+    else:
+        print(f"  [OK] Kernel release base match: official={res['orig_rel']} <-> ci={res['ci_rel']}")
     if res["official_image_verified"]:
         print(
             f"  [OK] Official OTA boot/kernel.img matches CI official_image_lz4_sha256 "

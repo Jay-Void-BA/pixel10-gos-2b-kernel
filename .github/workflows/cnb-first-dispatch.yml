@@ -143,7 +143,8 @@ jobs:
           #!/usr/bin/env bash
           case "${1:-}" in
             *sername*) printf '%s\n' "cnb" ;;
-            *) printf '%s\n' "${CNB_TOKEN:?CNB_TOKEN is not set}" ;;
+            *assword*) printf '%s\n' "${CNB_TOKEN:?CNB_TOKEN is not set}" ;;
+            *) exit 1 ;;
           esac
           SH
           then
@@ -237,9 +238,9 @@ jobs:
         id: dispatch
         env:
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
-          # sync_ok=false（CNB 上的目标 ref 不是本次提交）时必须强制关闭 CNB 触发，
-          # 否则会对陈旧提交启动构建；关闭后脚本安全回退 Tier 3。
-          CNB_TRIGGER_ENABLED: ${{ steps.cnb_sync.outputs.sync_ok == 'false' && 'false' || vars.CNB_TRIGGER_ENABLED || 'false' }}
+          # 仅当总开关显式开启且本次目标 ref 已成功同步到 CNB（sync_ok=true）时才允许远程触发；
+          # fork PR 跳过 sync（sync_ok 为空）或同步失败时均安全回退 Tier 3。
+          CNB_TRIGGER_ENABLED: ${{ steps.cnb_sync.outputs.sync_ok == 'true' && vars.CNB_TRIGGER_ENABLED == 'true' && 'true' || 'false' }}
           CNB_REPO: sladjkhfjklashfas/pixel10-gos-2b-kernel
           CNB_DEVPOOL_EVENT: ${{ steps.events.outputs.devpool_event }}
           CNB_CIPOOL_EVENT: ${{ steps.events.outputs.cipool_event }}
@@ -247,6 +248,11 @@ jobs:
           CNB_TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           CNB_EXPECTED_STAGES: ${{ steps.events.outputs.expected_stages }}
           CNB_EXTRA_ENV_JSON: ${{ steps.extra_env.outputs.extra_env }}
+          # 64 核 kernel-x86 验证构建：轮询上限 90 分钟（5400s），含 600s vscode keepAlive 最坏消耗 64×6000=384000 核秒 -> 预留 390000 核秒（108.3 核时）
+          # 16 核 CI 池 kernel-x86：最大消耗 16×5400=86400 核秒 -> 预留 90000 核秒（25 核时）；lint-arm64 预留 36000 核秒（10 核时）
+          CNB_POLL_TIMEOUT_SEC: ${{ steps.events.outputs.effective_mode == 'kernel-x86' && '5400' || '1800' }}
+          CNB_DEV_RESERVE_SEC: ${{ steps.events.outputs.effective_mode == 'kernel-x86' && '390000' || '72000' }}
+          CNB_CI_RESERVE_SEC: ${{ steps.events.outputs.effective_mode == 'kernel-x86' && '90000' || '36000' }}
         run: bash .github/scripts/cnb-dispatch.sh
 
   # ---------------------------------------------------------------------------
@@ -489,6 +495,7 @@ jobs:
             --notrim \
             --nokmi_symbol_list_strict_mode \
             --nokmi_symbol_list_violations_check
+          "${PWD}/tools/bazel" shutdown || true
           df -h
 
       - name: Verify hardening, OpenSSL CMS PKCS#7 signatures, and package Phase 2 outputs
@@ -599,3 +606,20 @@ jobs:
           path: ${{ runner.temp }}/artifacts/
           retention-days: 30
           if-no-files-found: error
+
+      - name: Clean CI/CD build environment and shred ephemeral signing key
+        if: always()
+        run: |
+          set -euo pipefail
+          if [[ -x "${RUNNER_TEMP}/work/kernel_pixel/tools/bazel" ]]; then
+            (cd "${RUNNER_TEMP}/work/kernel_pixel" && ./tools/bazel shutdown) || true
+          fi
+          find "${RUNNER_TEMP}" -name "signing_key.pem" -delete 2>/dev/null || true
+          rm -rf \
+            "${RUNNER_TEMP}/work" \
+            "${RUNNER_TEMP}/prebuilt" \
+            "${RUNNER_TEMP}/artifacts" \
+            "${RUNNER_TEMP}/ksu_added_exports.txt" \
+            "${HOME}/.cargo/registry" \
+            "${HOME}/.cargo/git" || true
+          df -h

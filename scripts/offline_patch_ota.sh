@@ -44,14 +44,17 @@ Optional:
   --avbroot <path>            Path to avbroot binary (default: avbroot in PATH)
   --afsr <path>               Path to afsr binary (default: afsr in PATH)
   --ksud <path>               Path to ksud binary (default: ksud in PATH)
-  --official-ota-cert <path>          Pinned official GrapheneOS frankel OTA cert (required unless --unsafe-skip-official-verify)
-  --official-avb-pkmd <path>          Pinned official GrapheneOS frankel AVB pkmd (required unless --unsafe-skip-official-verify)
-  --expected-official-pkmd-sha256 <h> 64-hex SHA-256 pin on --official-avb-pkmd (default: official frankel 3f7415ea...)
-  --unsafe-skip-official-verify       Skip official GrapheneOS OTA signature verification (NOT recommended)
-  --expected-pkmd-sha256 <h>          Optional 64-hex SHA-256 assertion on your --pkmd-avb
-  --min-ver <10-digit>                Refuse signing if OTA version < min-ver (hardware ARB anti-downgrade guard)
-  --current-bootloader <str>          Current device ro.boot.bootloader (triggers double-sideload ARB alert if changed)
-  --verify-attestation                Verify CI artifact provenance via `gh attestation verify` (all 11 assets)
+  --official-ota-cert <path>               Pinned official GrapheneOS frankel OTA cert (required unless --unsafe-skip-official-verify)
+  --official-avb-pkmd <path>               Pinned official GrapheneOS frankel AVB pkmd (required unless --unsafe-skip-official-verify)
+  --expected-official-pkmd-sha256 <h>      64-hex SHA-256 pin on --official-avb-pkmd (default: official frankel 3f7415ea...)
+  --expected-official-ota-cert-sha256 <h>  64-hex SHA-256 pin on --official-ota-cert (default: official frankel f48ad1f6...)
+  --unsafe-skip-official-verify            Skip official GrapheneOS OTA signature verification (NOT recommended)
+  --expected-pkmd-sha256 <h>               Optional 64-hex SHA-256 assertion on your --pkmd-avb
+  --min-ver <10-digit>                     Required (unless --unsafe-skip-arb-check): refuse OTA < min-ver (ARB anti-downgrade)
+  --current-bootloader <str>               Required (unless --unsafe-skip-arb-check): current ro.boot.bootloader (2x sideload ARB guard)
+  --current-baseband <str>                 Optional: current ro.boot.baseband (also flags firmware change if baseband bumped)
+  --unsafe-skip-arb-check                  Explicitly bypass mandatory --min-ver / --current-bootloader checks (NOT recommended)
+  --verify-attestation                     Verify CI artifact provenance via `gh attestation verify` (all 11 assets)
   --repo <owner/name>                 GitHub repo for attestation verify (default: Jay-Void-BA/pixel10-gos-2b-kernel)
   --allow-userland-only-reuse         Permit reusing a prior CI build ONLY when official_image_lz4_sha256, dtbo, dtb & kernel match
   --no-rescue                         Skip generating the same-key stock-kernel rescue OTA (not recommended)
@@ -73,10 +76,13 @@ KSUD_BIN="ksud"
 OFFICIAL_OTA_CERT=""
 OFFICIAL_AVB_PKMD=""
 EXPECTED_OFFICIAL_PKMD_SHA256="3f7415ea26f5df5b14ea6d153256071a7a1af9ce7b0970b7311cc463c7ea02c7"
+EXPECTED_OFFICIAL_OTA_CERT_SHA256="f48ad1f626b21dc9781b5c1c6f2c00b1e5b5d0aace2ba80772efdccd677de36d"
 UNSAFE_SKIP_OFFICIAL_VERIFY=0
 EXPECTED_PKMD_SHA256=""
 MIN_VER=""
 CURRENT_BOOTLOADER=""
+CURRENT_BASEBAND=""
+UNSAFE_SKIP_ARB_CHECK=0
 VERIFY_ATTESTATION=0
 ATTEST_REPO="Jay-Void-BA/pixel10-gos-2b-kernel"
 ALLOW_USERLAND_REUSE=0
@@ -97,11 +103,19 @@ while [[ $# -gt 0 ]]; do
     --ksud) KSUD_BIN="$2"; shift 2 ;;
     --official-ota-cert) OFFICIAL_OTA_CERT="$2"; shift 2 ;;
     --official-avb-pkmd) OFFICIAL_AVB_PKMD="$2"; shift 2 ;;
-    --expected-official-pkmd-sha256) EXPECTED_OFFICIAL_PKMD_SHA256="$2"; shift 2 ;;
+    --expected-official-pkmd-sha256) EXPECTED_OFFICIAL_PKMD_SHA256="${2:?Missing value for --expected-official-pkmd-sha256}"; shift 2 ;;
+    --expected-official-pkmd-sha256=*) EXPECTED_OFFICIAL_PKMD_SHA256="${1#*=}"; shift ;;
+    --expected-official-ota-cert-sha256) EXPECTED_OFFICIAL_OTA_CERT_SHA256="${2:?Missing value for --expected-official-ota-cert-sha256}"; shift 2 ;;
+    --expected-official-ota-cert-sha256=*) EXPECTED_OFFICIAL_OTA_CERT_SHA256="${1#*=}"; shift ;;
     --unsafe-skip-official-verify) UNSAFE_SKIP_OFFICIAL_VERIFY=1; shift ;;
-    --expected-pkmd-sha256) EXPECTED_PKMD_SHA256="$2"; shift 2 ;;
-    --min-ver) MIN_VER="$2"; shift 2 ;;
-    --current-bootloader) CURRENT_BOOTLOADER="$2"; shift 2 ;;
+    --expected-pkmd-sha256) EXPECTED_PKMD_SHA256="${2:?Missing value for --expected-pkmd-sha256}"; shift 2 ;;
+    --min-ver) MIN_VER="${2:?Missing value for --min-ver}"; shift 2 ;;
+    --min-ver=*) MIN_VER="${1#*=}"; shift ;;
+    --current-bootloader) CURRENT_BOOTLOADER="${2:?Missing value for --current-bootloader}"; shift 2 ;;
+    --current-bootloader=*) CURRENT_BOOTLOADER="${1#*=}"; shift ;;
+    --current-baseband) CURRENT_BASEBAND="${2:?Missing value for --current-baseband}"; shift 2 ;;
+    --current-baseband=*) CURRENT_BASEBAND="${1#*=}"; shift ;;
+    --unsafe-skip-arb-check) UNSAFE_SKIP_ARB_CHECK=1; shift ;;
     --verify-attestation) VERIFY_ATTESTATION=1; shift ;;
     --repo) ATTEST_REPO="$2"; shift 2 ;;
     --allow-userland-only-reuse) ALLOW_USERLAND_REUSE=1; shift ;;
@@ -120,16 +134,17 @@ for req_var in OTA_IN CI_DIR OUT_DIR KEY_AVB PKMD_AVB KEY_OTA CERT_OTA; do
   fi
 done
 
-for tool in "${AVBROOT_BIN}" "${AFSR_BIN}" "${KSUD_BIN}" python3 lz4 zstd tar; do
-  if ! command -v "${tool}" >/dev/null 2>&1; then
-    echo "ERROR: Required tool not found: ${tool}" >&2
-    exit 1
-  fi
-done
-
 if [[ -n "${MIN_VER}" && ! "${MIN_VER}" =~ ^[0-9]{10}$ ]]; then
   echo "ERROR: Invalid 10-digit --min-ver: ${MIN_VER}" >&2
   exit 1
+fi
+if [[ "${UNSAFE_SKIP_ARB_CHECK}" -eq 0 ]]; then
+  if [[ -z "${MIN_VER}" || -z "${CURRENT_BOOTLOADER}" ]]; then
+    echo "ERROR: HARD-BRICK GUARD (avbroot#598): --min-ver and --current-bootloader are REQUIRED (fail-closed)!" >&2
+    echo "       Connect Pixel 10 (frankel) over adb when using upgrade_frankel.sh, or pass --min-ver <10-digit> --current-bootloader <ro.boot.bootloader> explicitly." >&2
+    echo "       Pass --unsafe-skip-arb-check ONLY if you have already verified OTA version & bootloader ARB manually." >&2
+    exit 1
+  fi
 fi
 if [[ "${UNSAFE_SKIP_OFFICIAL_VERIFY}" -eq 0 ]]; then
   if [[ -z "${OFFICIAL_OTA_CERT}" || -z "${OFFICIAL_AVB_PKMD}" ]]; then
@@ -137,6 +152,24 @@ if [[ "${UNSAFE_SKIP_OFFICIAL_VERIFY}" -eq 0 ]]; then
     echo "       Pass --unsafe-skip-official-verify ONLY if you intentionally skip official OTA verification." >&2
     exit 1
   fi
+  if [[ ! "${EXPECTED_OFFICIAL_PKMD_SHA256}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "ERROR: --expected-official-pkmd-sha256 must be a non-empty 64-hex SHA-256 pin (fail-closed)." >&2
+    exit 1
+  fi
+  if [[ ! "${EXPECTED_OFFICIAL_OTA_CERT_SHA256}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "ERROR: --expected-official-ota-cert-sha256 must be a non-empty 64-hex SHA-256 pin (fail-closed)." >&2
+    exit 1
+  fi
+fi
+
+for tool in "${AVBROOT_BIN}" "${AFSR_BIN}" "${KSUD_BIN}" python3 lz4 zstd tar; do
+  if ! command -v "${tool}" >/dev/null 2>&1; then
+    echo "ERROR: Required tool not found: ${tool}" >&2
+    exit 1
+  fi
+done
+
+if [[ "${UNSAFE_SKIP_OFFICIAL_VERIFY}" -eq 0 ]]; then
   for f in "${OFFICIAL_OTA_CERT}" "${OFFICIAL_AVB_PKMD}"; do
     if [[ ! -f "${f}" ]]; then
       echo "ERROR: Official GrapheneOS verification key not found: ${f}" >&2
@@ -193,28 +226,59 @@ if expected_pkmd and pkmd_sha != expected_pkmd.lower():
     raise SystemExit(f"ERROR: avb_pkmd.bin SHA-256 mismatch! expected={expected_pkmd} actual={pkmd_sha}")
 print(f"  [OK] avb_pkmd.bin verified (1032 B RSA-4096, sha256={pkmd_sha[:16]}...)")
 
-# Verify CI SHA256SUMS.txt
+# Verify CI SHA256SUMS.txt (strict lowercase 64-hex, no CRLF/traversal/duplicates/extras, exact 10 required CI artifacts)
 sums_path = os.path.join(ci_dir, "SHA256SUMS.txt")
 if not os.path.isfile(sums_path):
     raise SystemExit(f"ERROR: Missing {sums_path}")
+import re
+required_sum_files = {
+    "Image.lz4", "dtb.img", "dtbo.img", "kernelsu.ko", "ksuinit-aarch64",
+    "signed-modules.tar.zst", "signing_key.x509", "muzel.config",
+    "KSU_SYMBOL_AUDIT.txt", "BUILD_INFO.txt",
+}
+seen_sum_files = set()
 checked = 0
-for line in open(sums_path, encoding="utf-8"):
-    line = line.strip()
-    if not line:
-        continue
-    want_hex, rel_name = line.split(None, 1)
-    rel_name = rel_name.lstrip("*")
-    fp = os.path.join(ci_dir, rel_name)
-    if not os.path.isfile(fp):
-        raise SystemExit(f"ERROR: Missing CI artifact listed in SHA256SUMS.txt: {rel_name}")
-    h = hashlib.sha256()
-    with open(fp, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    if h.hexdigest() != want_hex.lower():
-        raise SystemExit(f"ERROR: SHA-256 mismatch on CI artifact {rel_name}!")
-    checked += 1
-print(f"  [OK] Verified {checked} CI artifacts against SHA256SUMS.txt")
+with open(sums_path, "r", encoding="utf-8", newline="") as sf:
+    for lineno, raw_line in enumerate(sf, 1):
+        if "\r" in raw_line:
+            raise SystemExit(f"ERROR: Forbidden CR/CRLF in SHA256SUMS.txt at line {lineno}")
+        line = raw_line.rstrip("\n")
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]):
+            raise SystemExit(f"ERROR: Malformed SHA256SUMS.txt entry at line {lineno}: {line!r}")
+        want_hex = parts[0]
+        rel_name = parts[1][1:] if parts[1].startswith("*") else parts[1]
+        if (
+            not rel_name
+            or rel_name in (".", "..")
+            or "/" in rel_name
+            or "\\" in rel_name
+            or "\x00" in rel_name
+            or os.path.basename(rel_name) != rel_name
+        ):
+            raise SystemExit(f"ERROR: Forbidden path in SHA256SUMS.txt at line {lineno}: {rel_name!r}")
+        if rel_name in seen_sum_files:
+            raise SystemExit(f"ERROR: Duplicate entry in SHA256SUMS.txt at line {lineno}: {rel_name!r}")
+        fp = os.path.join(ci_dir, rel_name)
+        if not os.path.isfile(fp):
+            raise SystemExit(f"ERROR: Missing CI artifact listed in SHA256SUMS.txt: {rel_name}")
+        h = hashlib.sha256()
+        with open(fp, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        if h.hexdigest() != want_hex:
+            raise SystemExit(f"ERROR: SHA-256 mismatch on CI artifact {rel_name}!")
+        seen_sum_files.add(rel_name)
+        checked += 1
+if seen_sum_files != required_sum_files:
+    missing_sums = sorted(required_sum_files - seen_sum_files)
+    extra_sums = sorted(seen_sum_files - required_sum_files)
+    raise SystemExit(
+        f"ERROR: SHA256SUMS.txt entry set mismatch! missing={missing_sums}, extra={extra_sums}"
+    )
+print(f"  [OK] Verified {checked} CI artifacts against SHA256SUMS.txt (exact 10 required entries, zero extras)")
 PY
 
 if [[ "${VERIFY_ATTESTATION}" -eq 1 ]]; then
@@ -234,20 +298,35 @@ if [[ "${VERIFY_ATTESTATION}" -eq 1 ]]; then
 fi
 
 if [[ "${UNSAFE_SKIP_OFFICIAL_VERIFY}" -eq 0 ]]; then
-  python3 - "${OFFICIAL_AVB_PKMD}" "${EXPECTED_OFFICIAL_PKMD_SHA256}" <<'PY'
+  python3 - "${OFFICIAL_AVB_PKMD}" "${EXPECTED_OFFICIAL_PKMD_SHA256}" "${OFFICIAL_OTA_CERT}" "${EXPECTED_OFFICIAL_OTA_CERT_SHA256}" <<'PY'
 import hashlib, sys
 
-pkmd_path, expected = sys.argv[1], sys.argv[2].strip().lower()
+pkmd_path, expected_pkmd, cert_path, expected_cert = (
+    sys.argv[1],
+    sys.argv[2].strip().lower(),
+    sys.argv[3],
+    sys.argv[4].strip().lower(),
+)
 data = open(pkmd_path, "rb").read()
 if len(data) != 1032:
     raise SystemExit(f"ERROR: Official frankel AVB pkmd must be 1032 bytes, got {len(data)}")
-actual = hashlib.sha256(data).hexdigest()
-if expected and actual != expected:
+actual_pkmd = hashlib.sha256(data).hexdigest()
+if not expected_pkmd or actual_pkmd != expected_pkmd:
     raise SystemExit(
         f"ERROR: Official GrapheneOS frankel AVB pkmd SHA-256 mismatch! "
-        f"expected={expected} actual={actual}"
+        f"expected={expected_pkmd} actual={actual_pkmd}"
     )
-print(f"  [OK] Official GrapheneOS frankel AVB pkmd pinned (1032 B, sha256={actual[:16]}...)")
+cert_data = open(cert_path, "rb").read()
+actual_cert = hashlib.sha256(cert_data).hexdigest()
+if not expected_cert or actual_cert != expected_cert:
+    raise SystemExit(
+        f"ERROR: Official GrapheneOS frankel OTA cert SHA-256 mismatch! "
+        f"expected={expected_cert} actual={actual_cert}"
+    )
+print(
+    f"  [OK] Official GrapheneOS frankel trust anchors pinned "
+    f"(pkmd=1032B sha256={actual_pkmd[:16]}..., ota_cert sha256={actual_cert[:16]}...)"
+)
 PY
   echo "  Verifying official GrapheneOS frankel OTA cryptographic signature..."
   "${AVBROOT_BIN}" ota verify \
@@ -289,6 +368,12 @@ if min_ver and int(ota_ver) < int(min_ver):
     )
 if min_ver:
     print(f"  [OK] Anti-downgrade guard passed: OTA={ota_ver} >= installed --min-ver={min_ver}", file=sys.stderr)
+else:
+    print(
+        "  [WARN] --min-ver not provided; anti-downgrade guard inactive! "
+        "Verify manually that OTA version >= installed OS version (avbroot#598).",
+        file=sys.stderr,
+    )
 
 # Parse CI BUILD_INFO.txt
 bi = {}
@@ -347,12 +432,13 @@ echo "=== [3/8] Extract official partitions & verify kernel/official-image/dtbo/
   --directory "${WORK}/orig" \
   -p vbmeta -p boot -p dtbo -p init_boot -p vendor_kernel_boot -p system_dlkm -p vendor_dlkm -p abl -p modem
 
-FW_INFO="$(python3 - "${WORK}/orig/abl.img" "${WORK}/orig/modem.img" "${CURRENT_BOOTLOADER}" <<'PY'
+FW_INFO="$(python3 - "${WORK}/orig/abl.img" "${WORK}/orig/modem.img" "${CURRENT_BOOTLOADER}" "${CURRENT_BASEBAND}" <<'PY'
 import re, sys
 
 abl_bytes = open(sys.argv[1], "rb").read()
 modem_bytes = open(sys.argv[2], "rb").read()
 cur_bl = sys.argv[3].strip()
+cur_md = sys.argv[4].strip()
 
 m_bl = re.search(rb"deepspace-[0-9A-Za-z._-]+", abl_bytes)
 m_md = re.search(rb"g5400i-[0-9A-Za-z._-]+", modem_bytes)
@@ -361,10 +447,17 @@ ota_md = m_md.group(0).decode("ascii", "replace") if m_md else "unknown"
 print(f"  [INFO] Official OTA firmware: bootloader={ota_bl}, baseband={ota_md}", file=sys.stderr)
 
 bl_changed = "0"
-if cur_bl:
-    if ota_bl == "unknown":
-        print("  [WARN] Could not parse deepspace-* from abl.img; compare version-bootloader manually!", file=sys.stderr)
-    elif ota_bl != cur_bl:
+md_changed = "0"
+md_unchecked = "0"
+if ota_bl == "unknown":
+    bl_changed = "1"
+    print(
+        "  [WARN] Could not parse deepspace-* from abl.img; failing closed -> treating bootloader firmware as CHANGED "
+        "(compare version-bootloader manually and plan for 2x sideload if bumped)!",
+        file=sys.stderr,
+    )
+elif cur_bl:
+    if ota_bl != cur_bl:
         bl_changed = "1"
         print(
             f"  [!!! ARB ALERT !!!] Bootloader CHANGED: device={cur_bl} -> OTA={ota_bl}! "
@@ -372,14 +465,45 @@ if cur_bl:
             file=sys.stderr,
         )
     else:
-        print(f"  [OK] Bootloader unchanged ({ota_bl} == device {cur_bl}); single sideload suffices.", file=sys.stderr)
-print(f"{ota_bl}|{ota_md}|{bl_changed}")
+        print(f"  [OK] Bootloader unchanged ({ota_bl} == device {cur_bl}).", file=sys.stderr)
+else:
+    bl_changed = "1"
+    print(
+        f"  [WARN] --current-bootloader not provided (--unsafe-skip-arb-check); failing closed -> flagging 2x sideload check for OTA bootloader ({ota_bl})!",
+        file=sys.stderr,
+    )
+
+if ota_md == "unknown":
+    md_changed = "1"
+    print(
+        "  [WARN] Could not parse g5400i-* from modem.img; failing closed -> treating baseband firmware as CHANGED!",
+        file=sys.stderr,
+    )
+elif cur_md:
+    if ota_md != cur_md:
+        md_changed = "1"
+        print(
+            f"  [!!! ARB ALERT !!!] Baseband CHANGED: device={cur_md} -> OTA={ota_md}! "
+            "Hardware modem firmware changed; plan for 2x sideload after VAB merge (avbroot#598)!",
+            file=sys.stderr,
+        )
+    else:
+        print(f"  [OK] Baseband unchanged ({ota_md} == device {cur_md}).", file=sys.stderr)
+else:
+    md_unchecked = "1"
+    print(
+        f"  [WARN] --current-baseband not provided; baseband firmware NOT compared against device (verify ro.boot.baseband == {ota_md} manually)!",
+        file=sys.stderr,
+    )
+
+if bl_changed == "0" and md_changed == "0" and md_unchecked == "0":
+    print("  [OK] Bootloader and baseband firmware unchanged; single sideload suffices.", file=sys.stderr)
+elif bl_changed == "0" and md_changed == "0" and md_unchecked == "1":
+    print("  [OK] Bootloader unchanged; baseband NOT verified (pass --current-baseband to verify).", file=sys.stderr)
+print(f"{ota_bl}|{ota_md}|{bl_changed}|{md_changed}|{md_unchecked}")
 PY
 )"
-OTA_BOOTLOADER="${FW_INFO%%|*}"
-REST_FW="${FW_INFO#*|}"
-OTA_BASEBAND="${REST_FW%%|*}"
-BOOTLOADER_CHANGED="${REST_FW#*|}"
+IFS='|' read -r OTA_BOOTLOADER OTA_BASEBAND BOOTLOADER_CHANGED BASEBAND_CHANGED BASEBAND_UNCHECKED <<< "${FW_INFO}"
 
 # Unpack official boot.img, dtbo.img, and vendor_kernel_boot.img before staging anything
 mkdir -p "${WORK}/boot/b" "${WORK}/dtbo" "${WORK}/vkb/b"
@@ -624,7 +748,7 @@ mkdir -p "${WORK}/init_boot/orig_b" "${WORK}/init_boot/new_b"
   --output-tree "${WORK}/init_boot/new_tree" -q
 
 python3 - "${WORK}/init_boot" "${CI_DIR}" "${VERMAGIC_LOG}" <<'PY'
-import hashlib, os, re, sys
+import hashlib, os, posixpath, re, sys
 
 ib_dir, ci_dir, vm_log = sys.argv[1:4]
 
@@ -651,6 +775,74 @@ for req in ("init", "init.real", "kernelsu.ko", "ksu_config"):
     if not os.path.isfile(os.path.join(new_tree, req)):
         raise SystemExit(f"ERROR: Missing /{req} inside patched init_boot ramdisk!")
 
+# Audit CPIO entry types & POSIX permissions in orig_cpio.toml / new_cpio.toml
+# (guards against non-executable /init PID-1 panic, symlink swaps, or duplicate CPIO entries)
+def parse_cpio_entries(toml_path):
+    raw_txt = open(toml_path, "r", encoding="utf-8").read()
+    try:
+        import tomllib
+    except ImportError:
+        entries = []
+        cur = None
+        for ln in raw_txt.splitlines():
+            s = ln.strip()
+            if s == "[[entries]]":
+                if cur is not None:
+                    entries.append(cur)
+                cur = {}
+            elif cur is not None and "=" in s:
+                k, v = s.split("=", 1)
+                cur[k.strip()] = v.strip().strip('"')
+        if cur is not None:
+            entries.append(cur)
+    else:
+        entries = tomllib.loads(raw_txt).get("entries", [])
+    by_path = {}
+    dups = set()
+    for ent in entries:
+        raw_p = str(ent.get("path", "")).strip()
+        p = posixpath.normpath(raw_p.lstrip("/") or ".")
+        if p in by_path:
+            dups.add(p)
+        by_path[p] = ent
+    return by_path, dups
+
+orig_cpio, orig_dups = parse_cpio_entries(os.path.join(ib_dir, "orig_cpio.toml"))
+new_cpio, new_dups = parse_cpio_entries(os.path.join(ib_dir, "new_cpio.toml"))
+req_cpio = ("init", "init.real", "kernelsu.ko", "ksu_config")
+if "init" in orig_dups:
+    raise SystemExit("ERROR: Duplicate init entry detected in orig_cpio.toml!")
+dup_req = sorted(set(req_cpio) & new_dups)
+if dup_req:
+    raise SystemExit(f"ERROR: Duplicate CPIO entry detected in new_cpio.toml: {dup_req}")
+orig_init_ent = orig_cpio.get("init")
+if not orig_init_ent:
+    raise SystemExit("ERROR: Missing init entry in orig_cpio.toml!")
+if orig_init_ent.get("file_type") != "Regular":
+    raise SystemExit(f"ERROR: Official /init in orig_cpio.toml must be Regular, got {orig_init_ent.get('file_type')!r}")
+for name in req_cpio:
+    ent = new_cpio.get(name)
+    if not ent:
+        raise SystemExit(f"ERROR: Missing {name} entry in new_cpio.toml!")
+    if ent.get("file_type") != "Regular":
+        raise SystemExit(f"ERROR: /{name} in new_cpio.toml must be Regular, got {ent.get('file_type')!r}")
+    mode_s = str(ent.get("file_mode", "")).strip()
+    if not re.fullmatch(r"[0-7]{3,4}", mode_s):
+        raise SystemExit(f"ERROR: Invalid octal file_mode for /{name} in new_cpio.toml: {mode_s!r}")
+    mode_i = int(mode_s, 8)
+    if name == "init":
+        if (mode_i & 0o500) != 0o500 or (mode_i & 0o6022) != 0:
+            raise SystemExit(f"ERROR: Unsafe /init file_mode in new_cpio.toml: {mode_s}")
+    elif name == "init.real":
+        orig_mode = str(orig_init_ent.get("file_mode", "")).strip()
+        if mode_s != orig_mode or (mode_i & 0o500) != 0o500 or (mode_i & 0o6002) != 0:
+            raise SystemExit(
+                f"ERROR: /init.real file_mode drifted ({mode_s} != official /init {orig_mode})!"
+            )
+    else:
+        if (mode_i & 0o400) != 0o400 or (mode_i & 0o6022) != 0:
+            raise SystemExit(f"ERROR: Unsafe /{name} file_mode in new_cpio.toml: {mode_s}")
+
 if h256(os.path.join(new_tree, "init.real")) != h256(orig_init):
     raise SystemExit("ERROR: /init.real inside patched init_boot does NOT match official /init!")
 if h256(os.path.join(new_tree, "kernelsu.ko")) != h256(os.path.join(ci_dir, "kernelsu.ko")):
@@ -670,6 +862,8 @@ m_vm = re.search(rb"\x00vermagic=([^\x00]+)\x00", ksu_bytes)
 if not m_vm:
     raise SystemExit("ERROR: Missing vermagic in kernelsu.ko!")
 ksu_vm = m_vm.group(1).decode("utf-8", "replace")
+if "RANDSTRUCT_" not in ksu_vm:
+    raise SystemExit(f"ERROR: kernelsu.ko vermagic missing RANDSTRUCT_ seed: {ksu_vm!r}")
 
 swapped_labels = set()
 swapped_vms = set()
@@ -689,11 +883,62 @@ if swapped_labels != required_mod_parts:
 all_vms = swapped_vms | {ksu_vm}
 if len(all_vms) != 1:
     raise SystemExit(f"ERROR: Multiple vermagics across 6 kernel partitions: {sorted(all_vms)}")
+sole_vm = next(iter(all_vms))
+
+# Cross-check module/kernelsu vermagic against CI BUILD_INFO.txt (fail-closed; blocks mixing GitHub/CNB artifacts)
+bi = {}
+bi_path = os.path.join(ci_dir, "BUILD_INFO.txt")
+if not os.path.isfile(bi_path):
+    raise SystemExit(f"ERROR: Missing required CI metadata file: {bi_path}")
+for line in open(bi_path, encoding="utf-8"):
+    if "=" in line:
+        k, v = line.split("=", 1)
+        bi[k.strip()] = v.strip()
+bi_vm = bi.get("vermagic", "").strip()
+bi_rel = bi.get("kernel_release", "").strip()
+if not bi_vm or bi_vm == "unknown":
+    raise SystemExit(f"ERROR: CI BUILD_INFO.txt missing valid vermagic (got {bi_vm!r}); refusing fail-open skip!")
+if not bi_rel or bi_rel == "unknown":
+    raise SystemExit(f"ERROR: CI BUILD_INFO.txt missing valid kernel_release (got {bi_rel!r}); refusing fail-open skip!")
+if sole_vm != bi_vm:
+    raise SystemExit(
+        f"ERROR: Staged module vermagic ({sole_vm}) != CI BUILD_INFO.txt vermagic ({bi_vm})! "
+        "Never mix Image.lz4 and signed-modules/kernelsu.ko across different builds."
+    )
+if not sole_vm.startswith(bi_rel + " "):
+    raise SystemExit(
+        f"ERROR: Staged module vermagic ({sole_vm}) does not match CI kernel_release ({bi_rel})!"
+    )
+bi_ksu_ver = bi.get("ksu_version", "").strip()
+if not re.fullmatch(r"[0-9]+", bi_ksu_ver):
+    raise SystemExit(f"ERROR: CI BUILD_INFO.txt missing valid ksu_version (got {bi_ksu_ver!r})!")
+m_kv = re.search(rb"welcome to KernelSU version ([0-9]+)\b", ksu_bytes)
+if not m_kv:
+    raise SystemExit("ERROR: Embedded 'welcome to KernelSU version <N>' string missing in kernelsu.ko!")
+ko_ksu_ver = m_kv.group(1).decode("ascii")
+if ko_ksu_ver != bi_ksu_ver:
+    raise SystemExit(
+        f"ERROR: kernelsu.ko embedded version ({ko_ksu_ver}) != BUILD_INFO.txt ksu_version ({bi_ksu_ver})!"
+    )
+
+if "ci_image_lz4_sha256" in bi:
+    bi_ci_img_sha = bi.get("ci_image_lz4_sha256", "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", bi_ci_img_sha):
+        raise SystemExit(f"ERROR: Malformed/unknown ci_image_lz4_sha256 in BUILD_INFO.txt: {bi_ci_img_sha!r}")
+    actual_ci_img_sha = h256(os.path.join(ci_dir, "Image.lz4"))
+    if actual_ci_img_sha != bi_ci_img_sha:
+        raise SystemExit(
+            f"ERROR: CI Image.lz4 SHA-256 ({actual_ci_img_sha}) != BUILD_INFO.txt ci_image_lz4_sha256 ({bi_ci_img_sha})! "
+            "Never mix Image.lz4 and modules/BUILD_INFO across different builds."
+        )
+else:
+    print("  [WARN] Legacy BUILD_INFO.txt lacks ci_image_lz4_sha256; relying on SHA256SUMS.txt + vermagic binding.", file=sys.stderr)
 
 print(f"  [OK] init_boot dynamic os_version={hex(new_osv)} preserved")
+print("  [OK] new_cpio.toml verified (Regular files, safe executable /init & /init.real modes, zero duplicates)")
 print("  [OK] /init.real == official /init, /kernelsu.ko & /init bit-for-bit identical to CI")
 print("  [OK] /ksu_config verified exact bytes: force_feature=adb_root:0")
-print("  [OK] Single unified RANDSTRUCT vermagic across vendor_kernel_boot + system_dlkm + vendor_dlkm + kernelsu.ko")
+print("  [OK] Single unified RANDSTRUCT vermagic across vendor_kernel_boot + system_dlkm + vendor_dlkm + kernelsu.ko + BUILD_INFO.txt")
 PY
 
 OUT_ROOT="${OUT_DIR}/frankel-ota_update-${OTA_VER}-2b-root.zip"
@@ -868,13 +1113,23 @@ echo "  OTA Version       : ${OTA_VER}"
 echo "  OTA Bootloader    : ${OTA_BOOTLOADER}"
 echo "  OTA Baseband      : ${OTA_BASEBAND}"
 echo "  KernelSU Version  : ${CI_KSU_VERSION} (Flash kernel OTA FIRST; only THEN adb install -r matching Manager APK!)"
-if [[ "${BOOTLOADER_CHANGED}" -eq 1 ]]; then
+if [[ "${BOOTLOADER_CHANGED}" -eq 1 || "${BASEBAND_CHANGED}" -eq 1 ]]; then
   echo ""
   echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
-  echo "!!! BOOTLOADER ARB VERSION CHANGED: ${CURRENT_BOOTLOADER} -> ${OTA_BOOTLOADER}"
+  if [[ "${BOOTLOADER_CHANGED}" -eq 1 ]]; then
+    echo "!!! BOOTLOADER ARB VERSION CHANGED/UNVERIFIED: ${CURRENT_BOOTLOADER:-<unset>} -> ${OTA_BOOTLOADER}"
+  fi
+  if [[ "${BASEBAND_CHANGED}" -eq 1 ]]; then
+    echo "!!! BASEBAND FIRMWARE VERSION CHANGED/UNVERIFIED: ${CURRENT_BASEBAND:-<unset>} -> ${OTA_BASEBAND}"
+  fi
   echo "!!! (avbroot#598) After 1st sideload + desktop unlock + VAB merge"
   echo "!!! (fastboot getvar snapshot-update-status == none), you MUST sideload"
   echo "!!! this EXACT same signed OTA a 2nd time to align BOTH A/B slots!"
   echo "!!! Hardware ARB bricks are NOT recoverable even with OEM unlocking ON!"
   echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
+fi
+if [[ "${BASEBAND_UNCHECKED}" -eq 1 ]]; then
+  echo ""
+  echo "  [WARN] --current-baseband was not provided; verify device ro.boot.baseband == ${OTA_BASEBAND}"
+  echo "         (if baseband changed, sideload this EXACT same signed OTA a 2nd time after VAB merge)."
 fi

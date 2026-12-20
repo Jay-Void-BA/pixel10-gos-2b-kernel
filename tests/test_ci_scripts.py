@@ -152,27 +152,106 @@ class TestResolveUpstream(unittest.TestCase):
         rev = "a" * 40
         kp_sha = "b" * 40
         tag = "muzel-2026120600-ksu-32767-12345678"
+        req_names = [
+            "Image.lz4",
+            "dtb.img",
+            "dtbo.img",
+            "kernelsu.ko",
+            "ksuinit-aarch64",
+            "signed-modules.tar.zst",
+            "signing_key.x509",
+            "muzel.config",
+            "KSU_SYMBOL_AUDIT.txt",
+            "BUILD_INFO.txt",
+            "SHA256SUMS.txt",
+        ]
+        assets_11 = [{"name": n, "state": "uploaded", "size": 1024} for n in req_names]
+        assets_5 = assets_11[:5]
 
-        # 1. release_exists must verify ksu_sha in release body (reject mismatch & missing)
-        body_old = f"ksu_sha={old_ksu}\n"
-        body_new = f"ksu_sha={new_ksu}\n"
-        body_missing = "frankel_stable=2026120600\n"
-        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, f'{{"body": "{body_old.strip()}"}}')):
-            self.assertFalse(resolve_upstream.release_exists("o/r", tag, new_ksu))
-        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, f'{{"body": "{body_missing.strip()}"}}')):
-            self.assertFalse(resolve_upstream.release_exists("o/r", tag, new_ksu))
-        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, f'{{"body": "{body_new.strip()}"}}')):
-            self.assertTrue(resolve_upstream.release_exists("o/r", tag, new_ksu))
+        import json
 
-        # 2. find_reusable_release must fail closed if body lacks ksu_sha=
-        rel_missing_ksu = (
-            f'[{{"draft": false, "tag_name": "{tag}", '
-            f'"body": "prebuilt_kernel_rev={rev}\\nkernel_pixel_tag=2026120600\\nkernel_pixel_sha={kp_sha}\\n"}}]'
-        )
-        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, rel_missing_ksu)):
-            self.assertIsNone(
-                resolve_upstream.find_reusable_release("o/r", rev, new_ksu, "32767", "12345678")
-            )
+        def _rel_json(body: str, assets=None, *, tag_name=tag, draft=False, prerelease=False) -> str:
+            payload = {
+                "tag_name": tag_name,
+                "draft": draft,
+                "prerelease": prerelease,
+                "body": body,
+            }
+            if assets is not ...:
+                payload["assets"] = assets_11 if assets is None else assets
+            return json.dumps(payload)
+
+        # 1. release_exists must verify ksu_sha, prebuilt_kernel_rev, kernel_pixel_sha, and all 11 uploaded assets
+        body_old = f"prebuilt_kernel_rev={rev}\nkernel_pixel_sha={kp_sha}\nksu_sha={old_ksu}\nksu_version=32767\n"
+        body_new = f"prebuilt_kernel_rev={rev}\nkernel_pixel_sha={kp_sha}\nksu_sha={new_ksu}\nksu_version=32767\n"
+        body_missing_ksu = f"prebuilt_kernel_rev={rev}\nkernel_pixel_sha={kp_sha}\nksu_version=32767\n"
+        body_missing_rev = f"kernel_pixel_sha={kp_sha}\nksu_sha={new_ksu}\nksu_version=32767\n"
+        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, _rel_json(body_old))):
+            self.assertFalse(resolve_upstream.release_exists("o/r", tag, new_ksu, rev, kp_sha))
+        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, _rel_json(body_missing_ksu))):
+            self.assertFalse(resolve_upstream.release_exists("o/r", tag, new_ksu, rev, kp_sha))
+        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, _rel_json(body_missing_rev))):
+            self.assertFalse(resolve_upstream.release_exists("o/r", tag, new_ksu, rev, kp_sha))
+        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, _rel_json(body_new, assets=assets_5))):
+            self.assertFalse(resolve_upstream.release_exists("o/r", tag, new_ksu, rev, kp_sha))
+        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, _rel_json(body_new))):
+            self.assertTrue(resolve_upstream.release_exists("o/r", tag, new_ksu, rev, kp_sha))
+
+        # 2. Fail-closed on missing/None/dict assets, fake asset names, non-uploaded/zero-size, prerelease, manual mismatch
+        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, _rel_json(body_new, assets=...))):
+            self.assertFalse(resolve_upstream.release_exists("o/r", tag, new_ksu, rev, kp_sha))
+        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, json.dumps({"tag_name": tag, "body": body_new, "assets": None}))):
+            self.assertFalse(resolve_upstream.release_exists("o/r", tag, new_ksu, rev, kp_sha))
+        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, _rel_json(body_new, assets={}))):
+            self.assertFalse(resolve_upstream.release_exists("o/r", tag, new_ksu, rev, kp_sha))
+        fake_11 = [{"name": f"asset_{i}", "state": "uploaded", "size": 1024} for i in range(11)]
+        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, _rel_json(body_new, assets=fake_11))):
+            self.assertFalse(resolve_upstream.release_exists("o/r", tag, new_ksu, rev, kp_sha))
+        starter_assets = [dict(a, state="starter") if a["name"] == "Image.lz4" else a for a in assets_11]
+        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, _rel_json(body_new, assets=starter_assets))):
+            self.assertFalse(resolve_upstream.release_exists("o/r", tag, new_ksu, rev, kp_sha))
+        zero_assets = [dict(a, size=0) if a["name"] == "SHA256SUMS.txt" else a for a in assets_11]
+        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, _rel_json(body_new, assets=zero_assets))):
+            self.assertFalse(resolve_upstream.release_exists("o/r", tag, new_ksu, rev, kp_sha))
+        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, _rel_json(body_new, prerelease=True))):
+            self.assertFalse(resolve_upstream.release_exists("o/r", tag, new_ksu, rev, kp_sha))
+        # Missing or empty tag_name must fail closed (never skip tag check)
+        with mock.patch.object(
+            resolve_upstream,
+            "http_get",
+            return_value=(200, json.dumps({"draft": False, "prerelease": False, "body": body_new, "assets": assets_11})),
+        ):
+            self.assertFalse(resolve_upstream.release_exists("o/r", tag, new_ksu, rev, kp_sha))
+        # manual expected_prebuilt_rev must NOT skip body check when body contains a 40-char SHA
+        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, _rel_json(body_new))):
+            self.assertFalse(resolve_upstream.release_exists("o/r", tag, new_ksu, "manual", kp_sha))
+        body_manual = f"prebuilt_kernel_rev=manual\nkernel_pixel_sha={kp_sha}\nksu_sha={new_ksu}\nksu_version=32767\n"
+        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, _rel_json(body_manual))):
+            self.assertTrue(resolve_upstream.release_exists("o/r", tag, new_ksu, "manual", kp_sha))
+
+        # 3. find_reusable_release must fail closed on missing ksu_sha, missing/partial/fake assets, prerelease, wrong prefix, tag/body mismatch
+        good_body = f"prebuilt_kernel_rev={rev}\nkernel_pixel_tag=2026120600\nkernel_pixel_sha={kp_sha}\nksu_sha={new_ksu}\nksu_version=32767\n"
+        bad_cases = [
+            {"draft": False, "prerelease": False, "tag_name": tag, "assets": assets_11, "body": f"prebuilt_kernel_rev={rev}\nkernel_pixel_tag=2026120600\nkernel_pixel_sha={kp_sha}\nksu_version=32767\n"},
+            {"draft": False, "prerelease": False, "tag_name": tag, "assets": assets_5, "body": good_body},
+            {"draft": False, "prerelease": False, "tag_name": tag, "body": good_body},  # missing assets key
+            {"draft": False, "prerelease": True, "tag_name": tag, "assets": assets_11, "body": good_body},
+            {"draft": False, "prerelease": False, "tag_name": "evil-2026120600-ksu-32767-12345678", "assets": assets_11, "body": good_body},
+            {"draft": False, "prerelease": False, "tag_name": tag, "assets": assets_11, "body": good_body.replace("2026120600", "2026121600")},
+            {"draft": False, "prerelease": False, "tag_name": tag, "assets": assets_11, "body": good_body.replace("ksu_version=32767", "ksu_version=99999")},
+        ]
+        for rel_item in bad_cases:
+            with mock.patch.object(resolve_upstream, "http_get", return_value=(200, json.dumps([rel_item]))):
+                self.assertIsNone(
+                    resolve_upstream.find_reusable_release("o/r", rev, new_ksu, "32767", "12345678"),
+                    f"Expected None for bad release item: {rel_item}",
+                )
+        good_rel = [{"draft": False, "prerelease": False, "tag_name": tag, "assets": assets_11, "body": good_body}]
+        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, json.dumps(good_rel))):
+            found = resolve_upstream.find_reusable_release("o/r", rev, new_ksu, "32767", "12345678")
+            self.assertIsNotNone(found)
+            self.assertEqual(found["release_tag"], tag)
+            self.assertEqual(found["kernel_pixel_tag"], "2026120600")
 
     def test_ksu_version_validation_rejects_unicode_digits(self):
         self.assertTrue(resolve_upstream.is_valid_ksu_version("32767"))
@@ -338,6 +417,90 @@ class TestSyncManifest(unittest.TestCase):
             self.assertEqual(secret.read_text(encoding="utf-8"), "ORIGINAL_SECRET")
             self.assertFalse((ws / "sneaky_link").is_symlink())
             self.assertEqual((ws / "sneaky_link").read_text(encoding="utf-8"), "ok\n")
+
+    def test_remote_branch_probe_retries_on_timeout_and_falls_back_to_direct_sha(self):
+        calls = []
+
+        def fake_run_bounded(cmd, *, timeout, cwd=None, capture_output=False):
+            calls.append(timeout)
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+            return subprocess.CompletedProcess(cmd, 0, stdout="deadbeef\trefs/heads/17-qpr2-muzel\n", stderr="")
+
+        with (
+            mock.patch.object(sync_manifest, "run_bounded", side_effect=fake_run_bounded),
+            mock.patch.object(sync_manifest.time, "sleep"),
+        ):
+            self.assertEqual(
+                sync_manifest.probe_remote_branch(
+                    "https://github.com/GrapheneOS/kernel_common-6.18", "refs/heads/17-qpr2-muzel"
+                ),
+                "exists",
+            )
+        self.assertEqual(len(calls), 2)
+
+        # If all 3 attempts time out -> "unknown", and partition_manifest falls back to direct 40-char SHA fetch
+        def always_timeout(cmd, *, timeout, cwd=None, capture_output=False):
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+
+        with (
+            mock.patch.object(sync_manifest, "run_bounded", side_effect=always_timeout),
+            mock.patch.object(sync_manifest.time, "sleep"),
+        ):
+            self.assertEqual(
+                sync_manifest.probe_remote_branch(
+                    "https://github.com/GrapheneOS/kernel_common-6.18", "refs/heads/17-qpr2-muzel"
+                ),
+                "unknown",
+            )
+            sanitized, direct = sync_manifest.partition_manifest(SAMPLE_AOSP_MANIFEST)
+            self.assertEqual({d["path"] for d in direct}, {"build/kernel", "common"})
+            self.assertNotIn("kernel_common-6.18", sanitized)
+
+    def test_expected_manifest_revisions_extracted_for_hard_head_assert(self):
+        revs = sync_manifest.extract_expected_revisions(SAMPLE_AOSP_MANIFEST)
+        self.assertEqual(revs["build/kernel"], "5720ea70c1823c44acb7703edc68be3946312880")
+        self.assertEqual(revs["common"], "58c6344cf6c2103321b60b3bc50c5e5a6db7e6e5")
+
+    def test_run_bounded_kills_grandchild_holding_stdout_without_hanging(self):
+        import time as _time
+
+        t0 = _time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            sync_manifest.run_bounded(
+                ["sh", "-c", "sleep 30 & exit 0"],
+                timeout=1,
+                capture_output=True,
+            )
+        elapsed = _time.monotonic() - t0
+        self.assertLess(elapsed, 8.0, f"run_bounded hung for {elapsed:.2f}s waiting on grandchild pipe")
+
+    def test_direct_sha_fetch_does_not_retry_permanent_sha_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            spec = {
+                "path": "common",
+                "name": "GrapheneOS/kernel_common-6.18",
+                "url": "https://github.com/GrapheneOS/kernel_common-6.18",
+                "revision": "a" * 40,
+                "missing_upstream": "17-muzel",
+                "probe_reason": "absent",
+                "linkfiles": [],
+                "copyfiles": [],
+            }
+
+            def fake_run(cmd, *, timeout, cwd=None, capture_output=False):
+                if "rev-parse" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=("f" * 40) + "\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(sync_manifest, "run_bounded", side_effect=fake_run),
+                mock.patch.object(sync_manifest.time, "sleep") as sleep_mock,
+            ):
+                with self.assertRaises(sync_manifest.PermanentSyncError):
+                    sync_manifest.fetch_direct_sha_project(ws, spec)
+                sleep_mock.assert_not_called()
 
 
 class TestAllowedSigners(unittest.TestCase):
@@ -641,6 +804,97 @@ class TestVerifyPhase2Parity(unittest.TestCase):
                 )
             self.assertIn("kernel_release", str(ctx.exception))
 
+    def test_allows_2026121600_upstream_common_rebase_only_when_cryptographic_anchors_match(self):
+        # Simulates GrapheneOS 2026121600: official laguna prebuilt has gbe612a641401 while
+        # kernel_pixel@2026121600 manifest common was rebased to gdd9e9d4ad39b (same 6.18.67-android17-6-*-muzel-4k).
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_k, orig_dtbo, orig_dtb, ci_dir = self._build_fixture(
+                Path(tmp),
+                orig_banner=b"Linux version 6.18.67-android17-6-gbe612a641401-muzel-4k (build)\x00",
+                ci_banner=b"Linux version 6.18.67-android17-6-gdd9e9d4ad39b-dirty-muzel-4k (build)\x00",
+                official_img_sha="AUTO",
+                ci_stable="2026121600",
+            )
+            res = verify_phase2_parity.verify_parity(
+                orig_kernel=orig_k,
+                orig_dtbo=orig_dtbo,
+                orig_dtb=orig_dtb,
+                ci_dir=ci_dir,
+                ota_ver="2026121600",
+                allow_userland_reuse=False,
+                decompress_fn=_raw_reader,
+            )
+            self.assertTrue(res["official_image_verified"])
+            self.assertTrue(res["common_commit_rebased"])
+            self.assertTrue(res["ci_dirty"])
+
+        # Must FAIL CLOSED if -dirty is misplaced or multiple -g<hex> tokens appear
+        for bad_ci in (
+            b"Linux version 6.18.67-android17-6-dirty-gdd9e9d4ad39b-muzel-4k (build)\x00",
+            b"Linux version 6.18.67-android17-6-g1111111-gdd9e9d4ad39b-muzel-4k (build)\x00",
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                orig_k, orig_dtbo, orig_dtb, ci_dir = self._build_fixture(
+                    Path(tmp),
+                    orig_banner=b"Linux version 6.18.67-android17-6-gbe612a641401-muzel-4k (build)\x00",
+                    ci_banner=bad_ci,
+                    official_img_sha="AUTO",
+                    ci_stable="2026121600",
+                )
+                with self.assertRaises(RuntimeError) as ctx:
+                    verify_phase2_parity.verify_parity(
+                        orig_kernel=orig_k,
+                        orig_dtbo=orig_dtbo,
+                        orig_dtb=orig_dtb,
+                        ci_dir=ci_dir,
+                        ota_ver="2026121600",
+                        allow_userland_reuse=False,
+                        decompress_fn=_raw_reader,
+                    )
+                self.assertIn("Kernel release mismatch", str(ctx.exception))
+
+        # Must FAIL CLOSED if official_image_lz4_sha256 is missing
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_k, orig_dtbo, orig_dtb, ci_dir = self._build_fixture(
+                Path(tmp),
+                orig_banner=b"Linux version 6.18.67-android17-6-gbe612a641401-muzel-4k (build)\x00",
+                ci_banner=b"Linux version 6.18.67-android17-6-gdd9e9d4ad39b-dirty-muzel-4k (build)\x00",
+                official_img_sha=None,
+                ci_stable="2026121600",
+            )
+            with self.assertRaises(RuntimeError) as ctx:
+                verify_phase2_parity.verify_parity(
+                    orig_kernel=orig_k,
+                    orig_dtbo=orig_dtbo,
+                    orig_dtb=orig_dtb,
+                    ci_dir=ci_dir,
+                    ota_ver="2026121600",
+                    allow_userland_reuse=False,
+                    decompress_fn=_raw_reader,
+                )
+            self.assertIn("Kernel release mismatch", str(ctx.exception))
+
+        # Must FAIL CLOSED if Linux patchlevel differs (6.18.66 vs 6.18.67) even with matching anchors
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_k, orig_dtbo, orig_dtb, ci_dir = self._build_fixture(
+                Path(tmp),
+                orig_banner=b"Linux version 6.18.67-android17-6-gbe612a641401-muzel-4k (build)\x00",
+                ci_banner=b"Linux version 6.18.66-android17-6-gdd9e9d4ad39b-dirty-muzel-4k (build)\x00",
+                official_img_sha="AUTO",
+                ci_stable="2026121600",
+            )
+            with self.assertRaises(RuntimeError) as ctx:
+                verify_phase2_parity.verify_parity(
+                    orig_kernel=orig_k,
+                    orig_dtbo=orig_dtbo,
+                    orig_dtb=orig_dtb,
+                    ci_dir=ci_dir,
+                    ota_ver="2026121600",
+                    allow_userland_reuse=False,
+                    decompress_fn=_raw_reader,
+                )
+            self.assertIn("Kernel release mismatch", str(ctx.exception))
+
     def test_parse_avb_info_strict_fails_closed_on_missing_or_nonzero_flags_or_ril(self):
         sample_ok = (
             '    algorithm_type: Sha256Rsa4096,\n'
@@ -671,9 +925,9 @@ class TestVerifyPhase2Parity(unittest.TestCase):
             verify_phase2_parity.assert_avb_zero_flags(parsed_bad, "vbmeta.img")
 
     def test_audit_ota_payload_manifests_catches_firmware_tamper_and_super_overflow(self):
+        self.assertEqual(len(verify_phase2_parity.ARB_FIRMWARE_23_PARTITIONS), 23)
         base_parts = {
-            "abl": (3268608, "aa" * 32, 0),
-            "modem": (191406080, "bb" * 32, 0),
+            **{fw: (1_048_576, f"{i:02x}" * 32, 0) for i, fw in enumerate(sorted(verify_phase2_parity.ARB_FIRMWARE_23_PARTITIONS))},
             "pvmfw": (1048576, "cc" * 32, 0),
             "boot": (67108864, "11" * 32, 0),
             "dtbo": (16777216, "22" * 32, 0),
@@ -717,14 +971,49 @@ class TestVerifyPhase2Parity(unittest.TestCase):
             verify_phase2_parity.audit_payload_manifest_pair(orig_m, tampered_ts, label="rescue", is_root=False)
         self.assertIn("max_timestamp", str(ctx.exception))
 
-        # Super dynamic partition + COW overflow must fail closed
-        overflow_super = {
-            **resc_m,
+        # Super dynamic partition + COW overflow must fail closed (both groups identical, overflow by partition size)
+        overflow_orig = {
+            **orig_m,
             "groups": {"google_dynamic_partitions": (1_000_000_000, ["system", "system_dlkm", "vendor_dlkm"])},
         }
+        overflow_super = {
+            **resc_m,
+            "groups": overflow_orig["groups"],
+        }
         with self.assertRaises(RuntimeError) as ctx:
-            verify_phase2_parity.audit_payload_manifest_pair(orig_m, overflow_super, label="root", is_root=True)
+            verify_phase2_parity.audit_payload_manifest_pair(overflow_orig, overflow_super, label="root", is_root=True)
         self.assertIn("google_dynamic_partitions", str(ctx.exception))
+
+        # Reordered dynamic group members with identical size & member set must pass (order-insensitive)
+        reordered_groups = {
+            **resc_m,
+            "groups": {"google_dynamic_partitions": (8_527_020_032, ["vendor_dlkm", "system", "system_dlkm"])},
+        }
+        res_reordered = verify_phase2_parity.audit_payload_manifest_pair(
+            orig_m, reordered_groups, label="root", is_root=True
+        )
+        self.assertIn("google_dynamic_partitions", res_reordered["group_margins"])
+
+        # Forged/modified dynamic group definition in signed OTA must fail closed
+        forged_groups = {
+            **resc_m,
+            "groups": {"google_dynamic_partitions": (99_000_000_000, ["system", "system_dlkm", "vendor_dlkm"])},
+        }
+        with self.assertRaises(RuntimeError) as ctx:
+            verify_phase2_parity.audit_payload_manifest_pair(orig_m, forged_groups, label="root", is_root=True)
+        self.assertIn("group", str(ctx.exception).lower())
+
+        # Injected delta old_partition_info on full OTA must fail closed
+        injected_delta = {**resc_m, "old_info_partitions": {"abl"}}
+        with self.assertRaises(RuntimeError) as ctx:
+            verify_phase2_parity.audit_payload_manifest_pair(orig_m, injected_delta, label="root", is_root=True)
+        self.assertIn("old_partition_info", str(ctx.exception))
+
+        # Zero InstallOperations on non-zero partition must fail closed
+        zero_ops = {**resc_m, "op_counts": {k: (0 if k == "abl" else 1) for k in base_parts}}
+        with self.assertRaises(RuntimeError) as ctx:
+            verify_phase2_parity.audit_payload_manifest_pair(orig_m, zero_ops, label="root", is_root=True)
+        self.assertIn("abl", str(ctx.exception))
 
 
 class TestRepoShellAntiBrickGuards(unittest.TestCase):
@@ -733,7 +1022,7 @@ class TestRepoShellAntiBrickGuards(unittest.TestCase):
 
         rx = re.compile(r"\bfind\b[^\n|]*\|\s*grep\s+[^\n]*-[a-zA-Z]*q")
         hits = []
-        for pattern in ("scripts/*.sh", ".github/workflows/*.yml", ".github/workflows/*.yaml"):
+        for pattern in ("scripts/*.sh", ".github/scripts/*.sh", ".github/workflows/*.yml", ".github/workflows/*.yaml", ".cnb.yml"):
             for fp in sorted(REPO_ROOT.glob(pattern)):
                 for lineno, line in enumerate(fp.read_text(encoding="utf-8").splitlines(), 1):
                     if line.lstrip().startswith("#"):
@@ -742,15 +1031,250 @@ class TestRepoShellAntiBrickGuards(unittest.TestCase):
                         hits.append(f"{fp.relative_to(REPO_ROOT)}:{lineno}: {line.strip()}")
         self.assertEqual(hits, [], f"SIGPIPE-prone `find | grep -q` found: {hits}")
 
+    def test_cnb_yml_gate1_and_build_hygiene_invariants(self):
+        import re
+
+        cnb_text = (REPO_ROOT / ".cnb.yml").read_text(encoding="utf-8")
+        # Gate 1: Only api_trigger_* / web_trigger_* event keys allowed under "**"
+        # Check shutil.which("ruby") so Ubuntu 24.04 containers without ruby cleanly fall back to strict regex
+        ruby_bin = shutil.which("ruby")
+        if ruby_bin:
+            ruby_res = subprocess.run(
+                [
+                    ruby_bin,
+                    "-ryaml",
+                    "-e",
+                    'doc = YAML.load_file(ARGV[0]); abort("unexpected top-level keys") unless doc.is_a?(Hash) && doc.keys == ["**"] && doc["**"].is_a?(Hash); puts doc["**"].keys.join("\n")',
+                    str(REPO_ROOT / ".cnb.yml"),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ruby_res.returncode, 0, ruby_res.stderr)
+            event_keys = [k.strip() for k in ruby_res.stdout.splitlines() if k.strip()]
+        else:
+            top_keys = re.findall(r'^([^\s#][^:\n]*):\s*(?:#.*)?$', cnb_text, re.M)
+            self.assertEqual([k.strip().strip("\"'") for k in top_keys], ["**"])
+            event_keys = re.findall(r'^  [\'"]?([A-Za-z0-9_.-]+)[\'"]?:\s*(?:#.*)?$', cnb_text, re.M)
+        self.assertGreater(len(event_keys), 0)
+        for ev in event_keys:
+            self.assertTrue(
+                ev.startswith(("api_trigger_", "web_trigger_")),
+                f"Forbidden CNB Gate 1 trigger key in .cnb.yml: {ev}",
+            )
+        # Zero Huawei ecosystem mirrors
+        self.assertNotRegex(cnb_text.lower(), r"huaweicloud|myhuaweicloud|huawei\.com")
+        # Must export GITHUB_REPOSITORY for resolve_upstream.py dedup and shutdown Bazel + cleanup /tmp/build
+        self.assertEqual(cnb_text.count('GITHUB_REPOSITORY: "Jay-Void-BA/pixel10-gos-2b-kernel"'), 3)
+        self.assertGreaterEqual(cnb_text.count('tools/bazel" shutdown || true'), 3)
+        self.assertEqual(cnb_text.count("cpus: 64"), 2)
+        self.assertEqual(cnb_text.count("        BAZEL_JOBS:"), 3)
+        self.assertEqual(cnb_text.count("        CARGO_BUILD_JOBS:"), 3)
+        self.assertEqual(cnb_text.count("'--local_ram_resources=HOST_RAM*.65'"), 3)
+        self.assertGreaterEqual(cnb_text.count("signing_key.pem"), 3)
+        self.assertGreaterEqual(cnb_text.count("trap cleanup_build_env EXIT"), 3)
+        self.assertEqual(cnb_text.count("trap '' TERM INT"), 3)
+        self.assertEqual(cnb_text.count("trap 'exit 143' TERM"), 3)
+        self.assertEqual(cnb_text.count("trap 'exit 130' INT"), 3)
+        self.assertEqual(cnb_text.count('case "$TMP_AVAIL_KB" in'), 3)
+        self.assertNotIn("1600h 开发池：x86_64 16 核", cnb_text)
+        self.assertGreaterEqual(cnb_text.count("rm -rf /tmp/build"), 6)
+
+    def test_workflows_and_cnb_dispatch_hardening_guards(self):
+        build_wf = (REPO_ROOT / ".github" / "workflows" / "build-muzel-ksu.yml").read_text(encoding="utf-8")
+        self.assertIn('tools/bazel" shutdown || true', build_wf)
+        self.assertIn("publish-release-${{ needs.check-update.outputs.release_tag }}", build_wf)
+        self.assertIn("if: always()", build_wf)
+        self.assertIn("signing_key.pem", build_wf)
+
+        dispatch_wf = (REPO_ROOT / ".github" / "workflows" / "cnb-first-dispatch.yml").read_text(encoding="utf-8")
+        self.assertIn('tools/bazel" shutdown || true', dispatch_wf)
+        self.assertIn("steps.cnb_sync.outputs.sync_ok == 'true'", dispatch_wf)
+        self.assertIn("*assword*)", dispatch_wf)
+        self.assertIn("if: always()", dispatch_wf)
+        self.assertIn("signing_key.pem", dispatch_wf)
+        # 64C x (5400s + 600s keepAlive) = 384000 core-sec -> dev reserve >= 390000; 16C x 5400s = 86400 -> CI reserve >= 90000
+        self.assertIn("'390000'", dispatch_wf)
+        self.assertIn("CNB_CI_RESERVE_SEC:", dispatch_wf)
+        self.assertIn("'90000'", dispatch_wf)
+
+        dispatch_sh = (REPO_ROOT / ".github" / "scripts" / "cnb-dispatch.sh").read_text(encoding="utf-8")
+        self.assertIn('BUSINESS_SUCCESS" -ne "$BUSINESS_TOTAL"', dispatch_sh)
+        self.assertIn('BUSINESS_TOTAL" -lt "$CNB_EXPECTED_STAGES"', dispatch_sh)
+        self.assertIn("0[0-9]*", dispatch_sh)
+        self.assertIn("WORKSPACE_CLEANUP_ATTEMPTED", dispatch_sh)
+        self.assertIn("trap '' INT TERM", dispatch_sh)
+        self.assertIn('rm -rf "$WORK_DIR" || true', dispatch_sh)
+        self.assertNotIn('stop_workspace "$STARTED_SN"\n', dispatch_sh)
+
+        # Leading-zero octal input (09) must fail cleanly at validation, not crash bash arithmetic
+        env = os.environ.copy()
+        env["CNB_POLL_INTERVAL_SEC"] = "09"
+        env["CNB_TRIGGER_ENABLED"] = "false"
+        res = subprocess.run(
+            ["bash", str(REPO_ROOT / ".github" / "scripts" / "cnb-dispatch.sh")],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertNotIn("value too great for base", res.stderr + res.stdout)
+
+    def test_build_ksuinit_enforces_supported_ndk_on_fallback_and_source_properties(self):
+        script_path = REPO_ROOT / "scripts" / "build_ksuinit.sh"
+        txt = script_path.read_text(encoding="utf-8")
+        # Final NDK gate (after NDK_FALLBACK_URL extraction) must validate is_supported_ndk_dir
+        self.assertIn('! is_supported_ndk_dir "${NDK_HOME}"', txt)
+        # Extract and runtime-test is_supported_ndk_dir() directly in bash
+        import re
+
+        m = re.search(r"is_supported_ndk_dir\(\)\s*\{.*?\n\}", txt, re.S)
+        self.assertIsNotNone(m, "is_supported_ndk_dir() function not found")
+        fn_src = m.group(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            d_r27 = Path(tmp, "android-ndk-r27c")
+            d_r27.mkdir()
+            (d_r27 / "source.properties").write_text("Pkg.Desc = Android NDK\nPkg.Revision = 27.2.12479018\n", encoding="utf-8")
+            d_r30 = Path(tmp, "android-ndk-r30")
+            d_r30.mkdir()
+            (d_r30 / "source.properties").write_text("Pkg.Desc = Android NDK\nPkg.Revision = 30.0.123456\n", encoding="utf-8")
+            d_spoof = Path(tmp, "29.0.1")
+            d_spoof.mkdir()
+            (d_spoof / "source.properties").write_text("Pkg.Desc = Android NDK\nPkg.Revision = 30.1.0\n", encoding="utf-8")
+            d_r28_no_props = Path(tmp, "android-ndk-r28b")
+            d_r28_no_props.mkdir()
+            for d_path, want_ok in ((d_r27, True), (d_r28_no_props, True), (d_r30, False), (d_spoof, False)):
+                res = subprocess.run(
+                    ["bash", "-c", f'{fn_src}\nis_supported_ndk_dir "$1"', "_", str(d_path)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode == 0, want_ok, f"Unexpected NDK verdict for {d_path.name}")
+
     def test_verify_and_package_asserts_kernelsu_version_and_clean_heredoc(self):
         txt = (REPO_ROOT / "scripts" / "verify_and_package.sh").read_text(encoding="utf-8")
         self.assertIn("welcome to KernelSU version ", txt)
+        for extra_flag in (
+            "CONFIG_RANDOMIZE_BASE=y",
+            "CONFIG_RANDOMIZE_KSTACK_OFFSET_DEFAULT=y",
+            "CONFIG_STRICT_KERNEL_RWX=y",
+            "CONFIG_SECCOMP_FILTER=y",
+            "CONFIG_SECURITY_SELINUX=y",
+            "CONFIG_SECURITY_LOCKDOWN_LSM=y",
+            "CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY=y",
+        ):
+            self.assertIn(extra_flag, txt)
+        # All modules must verify SHA-256 OID present and SHA-1 OID absent in PKCS#7 CMS DER
+        self.assertIn(r"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01", txt)
+        self.assertIn(r"\x06\x05\x2b\x0e\x03\x02\x1a", txt)
+        self.assertIn("ci_image_lz4_sha256=${CI_IMAGE_LZ4_SHA256}", txt)
+        self.assertIn('-T"${ZSTD_NBTHREADS:-0}"', txt)
         # Ensure BUILD_INFO.txt heredoc contains no $(...) command substitutions
         import re
 
         m = re.search(r'cat > "\$\{OUT_DIR\}/BUILD_INFO\.txt" <<EOF\n(.*?)\nEOF', txt, re.S)
         self.assertIsNotNone(m, "BUILD_INFO.txt heredoc not found")
         self.assertNotIn("$(", m.group(1), "Command substitution inside heredoc suppresses set -e!")
+
+
+class TestOfflinePatchOtaGuards(unittest.TestCase):
+    def test_cli_supports_equals_flags_and_enforces_mandatory_arb_and_official_pins(self):
+        script = str(REPO_ROOT / "scripts" / "offline_patch_ota.sh")
+        # Must accept --min-ver=..., --current-bootloader=..., --current-baseband=..., --unsafe-skip-arb-check
+        res_help = subprocess.run(
+            [
+                "bash", script,
+                "--min-ver=2026120600",
+                "--current-bootloader=deepspace-17.4-16433848",
+                "--current-baseband=g5400i-260818-261007-B-16536938",
+                "--unsafe-skip-arb-check",
+                "--help",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_help.returncode, 0, res_help.stderr)
+
+        # Runtime negative test 1: omitting --min-ver / --current-bootloader must fail closed at CLI gate
+        with tempfile.TemporaryDirectory() as tmp:
+            dummy_files = {}
+            for name in ("ota.zip", "avb.key", "pkmd.bin", "ota.key", "ota.crt", "gos.crt", "gos.pkmd"):
+                p = Path(tmp, name)
+                p.write_bytes(b"x")
+                dummy_files[name] = str(p)
+            ci_dir = Path(tmp, "ci")
+            ci_dir.mkdir()
+            base_args = [
+                "bash", script,
+                "--ota-in", dummy_files["ota.zip"],
+                "--ci-dir", str(ci_dir),
+                "--out-dir", str(Path(tmp, "out")),
+                "--avbroot", "/usr/bin/true",
+                "--afsr", "/usr/bin/true",
+                "--ksud", "/usr/bin/true",
+                "--key-avb", dummy_files["avb.key"],
+                "--pkmd-avb", dummy_files["pkmd.bin"],
+                "--key-ota", dummy_files["ota.key"],
+                "--cert-ota", dummy_files["ota.crt"],
+                "--official-ota-cert", dummy_files["gos.crt"],
+                "--official-avb-pkmd", dummy_files["gos.pkmd"],
+            ]
+            # Run with minimal PATH (/usr/bin:/bin, lacking lz4/zstd on minimal CI containers)
+            # to prove CLI hard-brick & official-pin gates fail closed BEFORE external tool checks
+            minimal_env = {"PATH": "/usr/bin:/bin"}
+            res_no_arb = subprocess.run(base_args, env=minimal_env, capture_output=True, text=True)
+            self.assertNotEqual(res_no_arb.returncode, 0)
+            self.assertIn("HARD-BRICK GUARD", res_no_arb.stderr)
+
+            # Runtime negative test 2: emptying --expected-official-pkmd-sha256 must fail closed
+            res_empty_pkmd = subprocess.run(
+                base_args + [
+                    "--min-ver=2026120600",
+                    "--current-bootloader=deepspace-17.4-16433848",
+                    "--expected-official-pkmd-sha256=",
+                ],
+                env=minimal_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_empty_pkmd.returncode, 0)
+            self.assertIn("--expected-official-pkmd-sha256", res_empty_pkmd.stderr)
+
+            # Runtime negative test 3: emptying --expected-official-ota-cert-sha256 must fail closed
+            res_empty_cert = subprocess.run(
+                base_args + [
+                    "--min-ver=2026120600",
+                    "--current-bootloader=deepspace-17.4-16433848",
+                    "--expected-official-ota-cert-sha256=",
+                ],
+                env=minimal_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_empty_cert.returncode, 0)
+            self.assertIn("--expected-official-ota-cert-sha256", res_empty_cert.stderr)
+
+        # Static contract assertions for dual trust anchors, strict SHA256SUMS, cpio modes, and firmware ARB separation
+        txt = Path(script).read_text(encoding="utf-8")
+        self.assertIn("EXPECTED_OFFICIAL_OTA_CERT_SHA256=", txt)
+        self.assertIn("f48ad1f626b21dc9781b5c1c6f2c00b1e5b5d0aace2ba80772efdccd677de36d", txt)
+        self.assertIn("--unsafe-skip-arb-check", txt)
+        self.assertIn("--current-baseband", txt)
+        self.assertIn('if "RANDSTRUCT_" not in ksu_vm:', txt)
+        self.assertNotIn("if os.path.isfile(bi_path):", txt)
+        self.assertIn("seen_sum_files != required_sum_files", txt)
+        self.assertIn("BASEBAND_CHANGED", txt)
+        self.assertIn("BASEBAND_UNCHECKED", txt)
+        self.assertNotIn('elif [[ "${BASEBAND_UNCHECKED}" -eq 1 ]]', txt)
+        self.assertIn("new_cpio.toml", txt)
+        self.assertIn("file_mode", txt)
+        self.assertIn("except ImportError:", txt)
+        self.assertIn("posixpath.normpath", txt)
+        self.assertIn("welcome to KernelSU version ", txt)
+        self.assertIn("ci_image_lz4_sha256", txt)
+        sop_txt = (REPO_ROOT / "docs" / "PHASE2_OFFLINE_SOP.md").read_text(encoding="utf-8")
+        self.assertIn("slot-unbootable", sop_txt)
+        self.assertIn("NeoZygisk", sop_txt)
 
 
 if __name__ == "__main__":

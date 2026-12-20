@@ -265,6 +265,7 @@ jobs:
             --notrim \
             --nokmi_symbol_list_strict_mode \
             --nokmi_symbol_list_violations_check
+          "${PWD}/tools/bazel" shutdown || true
           df -h
 
       - name: Verify hardening, OpenSSL CMS PKCS#7 signatures, and package Phase 2 outputs
@@ -362,12 +363,32 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+      - name: Clean CI/CD build environment and shred ephemeral signing key
+        if: always()
+        run: |
+          set -euo pipefail
+          if [[ -x "${RUNNER_TEMP}/work/kernel_pixel/tools/bazel" ]]; then
+            (cd "${RUNNER_TEMP}/work/kernel_pixel" && ./tools/bazel shutdown) || true
+          fi
+          find "${RUNNER_TEMP}" -name "signing_key.pem" -delete 2>/dev/null || true
+          rm -rf \
+            "${RUNNER_TEMP}/work" \
+            "${RUNNER_TEMP}/prebuilt" \
+            "${RUNNER_TEMP}/artifacts" \
+            "${RUNNER_TEMP}/ksu_added_exports.txt" \
+            "${HOME}/.cargo/registry" \
+            "${HOME}/.cargo/git" || true
+          df -h
+
   publish-release:
     name: Attest & Publish GitHub Release
     needs: [check-update, build-muzel-ksu]
     if: needs.check-update.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    concurrency:
+      group: publish-release-${{ needs.check-update.outputs.release_tag }}
+      cancel-in-progress: false
     permissions:
       contents: write
       id-token: write

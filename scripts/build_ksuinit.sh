@@ -34,8 +34,19 @@ trap cleanup_ndk_tmp EXIT
 is_supported_ndk_dir() {
   local d="$1"
   [[ -n "${d}" && -d "${d}" ]] || return 1
-  local maj
-  maj="$(basename "${d}" | cut -d. -f1)"
+  local maj=""
+  if [[ -f "${d}/source.properties" ]]; then
+    maj="$(awk -F= '/^[[:space:]]*Pkg\.Revision[[:space:]]*=/{gsub(/[[:space:]]/, "", $2); split($2, a, "."); print a[1]; exit}' "${d}/source.properties")"
+  fi
+  if [[ -z "${maj}" ]]; then
+    local bn
+    bn="$(basename "${d}")"
+    if [[ "${bn}" =~ ^android-ndk-r([0-9]+) ]]; then
+      maj="${BASH_REMATCH[1]}"
+    else
+      maj="$(printf '%s' "${bn}" | cut -d. -f1)"
+    fi
+  fi
   [[ "${maj}" == "29" || "${maj}" == "28" || "${maj}" == "27" ]]
 }
 
@@ -74,8 +85,8 @@ if [[ -z "${NDK_HOME}" ]]; then
   fi
 fi
 
-if [[ -z "${NDK_HOME}" || ! -d "${NDK_HOME}" ]]; then
-  echo "ERROR: Supported Android NDK (r27/r28/r29) not found on runner." >&2
+if [[ -z "${NDK_HOME}" ]] || ! is_supported_ndk_dir "${NDK_HOME}"; then
+  echo "ERROR: Supported Android NDK (r27/r28/r29) not found on runner (got NDK_HOME=${NDK_HOME:-unset})." >&2
   echo "Refusing to link PID 1 ksuinit with NDK r30+ --allow-multiple-definition." >&2
   echo "Set verified NDK_FALLBACK_URL + NDK_FALLBACK_SHA256 or restore NDK r29." >&2
   exit 1

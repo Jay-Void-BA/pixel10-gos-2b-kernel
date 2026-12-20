@@ -88,6 +88,13 @@ REQUIRED_CONFIGS=(
   'CONFIG_FORTIFY_SOURCE=y'
   'CONFIG_HARDENED_USERCOPY=y'
   'CONFIG_HARDENED_USERCOPY_DEFAULT_ON=y'
+  'CONFIG_RANDOMIZE_BASE=y'
+  'CONFIG_RANDOMIZE_KSTACK_OFFSET_DEFAULT=y'
+  'CONFIG_STRICT_KERNEL_RWX=y'
+  'CONFIG_SECCOMP_FILTER=y'
+  'CONFIG_SECURITY_SELINUX=y'
+  'CONFIG_SECURITY_LOCKDOWN_LSM=y'
+  'CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY=y'
   'CONFIG_RUST=y'
   'CONFIG_ANDROID_BINDER_IPC_RUST=m'
   'CONFIG_LOCALVERSION="-4k"'
@@ -216,6 +223,11 @@ def verify_one(idx_and_path):
         return name, None, f"invalid sig_len={sig_len}"
 
     sig_der = data[hdr_start - sig_len : hdr_start]
+    # Assert SHA-256 digest OID present and SHA-1 digest OID absent in every module PKCS#7 CMS
+    if b"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01" not in sig_der:
+        return name, None, "PKCS#7 CMS signature missing SHA-256 digest OID"
+    if b"\x06\x05\x2b\x0e\x03\x02\x1a" in sig_der:
+        return name, None, "PKCS#7 CMS signature contains forbidden SHA-1 OID"
     payload = data[: hdr_start - sig_len]
     p_file = os.path.join(work_tmp, f"p_{idx}.bin")
     s_file = os.path.join(work_tmp, f"s_{idx}.der")
@@ -424,7 +436,7 @@ for meta in \
   'init.insmod.*.cfg'; do
   find "${DIST_DIR}" -maxdepth 1 -type f -name "${meta}" -exec cp -f {} "${MOD_STAGE}/meta/" \;
 done
-tar -C "${MOD_STAGE}" -cf - modules meta | zstd -T0 -9 -o "${OUT_DIR}/signed-modules.tar.zst"
+tar -C "${MOD_STAGE}" -cf - modules meta | zstd -T"${ZSTD_NBTHREADS:-0}" -9 -o "${OUT_DIR}/signed-modules.tar.zst"
 
 # Hard-assert ZERO private key material in output directory (avoid find|grep -q SIGPIPE)
 if [[ -n "$(find "${OUT_DIR}" \( -name '*.pem' -o -name '*.key' -o -name '*.pk8' \) -print -quit)" ]]; then
@@ -450,6 +462,7 @@ fi
 
 # Evaluate all command substitutions outside heredoc so `set -e` catches failures
 SIGNING_CERT_SHA256="$(sha256sum "${OUT_DIR}/signing_key.x509" | awk '{print $1}')"
+CI_IMAGE_LZ4_SHA256="$(sha256sum "${OUT_DIR}/Image.lz4" | awk '{print $1}')"
 FLAT_KO_COUNT="$(find "${DIST_DIR}" -maxdepth 1 -name '*.ko' | wc -l | tr -d ' ')"
 IMAGE_LZ4_BYTES="$(wc -c < "${OUT_DIR}/Image.lz4" | tr -d ' ')"
 DTBO_BYTES="$(wc -c < "${OUT_DIR}/dtbo.img" | tr -d ' ')"
@@ -473,6 +486,7 @@ ndk_version=${NDK_VERSION_META}
 kernel_release=${KERNEL_RELEASE}
 vermagic=${VERMAGIC}
 kernel_banner=${KERNEL_BANNER}
+ci_image_lz4_sha256=${CI_IMAGE_LZ4_SHA256}
 signing_cert_sha256=${SIGNING_CERT_SHA256}
 flat_ko_count=${FLAT_KO_COUNT}
 image_lz4_bytes=${IMAGE_LZ4_BYTES}
