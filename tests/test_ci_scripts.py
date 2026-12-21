@@ -1748,6 +1748,16 @@ class TestCnb16CoreToolchainAndPublish(unittest.TestCase):
         self.assertIn("1.100.1", df)
         self.assertIn("27.2.12479018", df)
         self.assertIn("/opt/toolchain", df)
+        # CNB `docker:cache` builds from a bare ubuntu:24.04 image with NO CA bundle
+        # ("No system certificates available"). Forcing apt onto https deadlocks the
+        # build (cannot fetch https before ca-certificates is installed). Regression
+        # guard: apt bootstrap must stay on ubuntu's default HTTP sources (apt still
+        # GPG-verifies package integrity); rustup/NDK stay https + hash-anchored.
+        self.assertNotIn("s|http://|https://|g", df)
+        self.assertIn("ca-certificates", df)
+        # The HTTPS rustup/NDK RUN steps must come AFTER ca-certificates is installed.
+        self.assertGreater(df.find("static.rust-lang.org"), df.find("ca-certificates"))
+        self.assertGreater(df.find('"${NDK_URL}"'), df.find("ca-certificates"))
         # All remote downloads HTTPS; apt sources rewritten to https.
         self.assertIn("dl.google.com", df)
         self.assertIn("static.rust-lang.org", df)

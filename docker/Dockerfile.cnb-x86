@@ -29,9 +29,15 @@ ARG RUSTUP_INIT_SHA256=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0
 ARG NDK_ZIP_SHA1=090e8083a715fdb1a3e402d0763c388abb03fb4e
 ARG NDK_URL=https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
 
-# 1) 基础构建依赖：apt 源强制 https，固定不装推荐包，随后清空列表减小镜像
-RUN sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true \
- && apt-get update \
+# 1) 基础构建依赖：固定不装推荐包，随后清空列表减小镜像。
+# 注意：CNB `docker:cache` 的 build 环境从裸 `ubuntu:24.04` 启动，基础镜像不含
+# `ca-certificates`（实机日志："No system certificates available. Try installing
+# ca-certificates."）。若像普通 stage 那样把 apt 源强制改成 https，会形成「装 CA 之
+# 前无法用 HTTPS 拉 apt」的鸡生蛋死锁（`Certificate verification failed ... issuer is
+# unknown`）。因此这一段 apt 走 ubuntu 官方默认 HTTP 源（经 CNB 内网出口），apt 仍以
+# GPG 签名强校验包完整性（传输层用 HTTP 不削弱供应链完整性）；同一 RUN 内安装
+# `ca-certificates` 后，后续 rustup / NDK 下载依旧强制 HTTPS + 哈希锚定。
+RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       repo rsync lz4 zstd cpio kmod openssl binutils android-sdk-libsparse-utils \
       bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \

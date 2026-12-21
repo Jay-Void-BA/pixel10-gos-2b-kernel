@@ -57,4 +57,4 @@ bash scripts/offline_patch_ota.sh \
 - `scripts/cnb_publish_release.py` 仅上传**精确 11 项白名单**文件；拒绝任何额外文件/子目录/符号链接，拒绝任何私钥扩展名（`.pem/.key/.pk8/.p12/.jks/.keystore`）及文件头 PEM `PRIVATE KEY` 标记。
 - 上传前重新计算并交叉核对 `SHA256SUMS.txt`，防止篡改。
 - CNB 令牌仅经 HTTP `Authorization: Bearer` 头从环境变量读取；**绝不**出现在命令行参数、临时文件或日志中。
-- `docker/Dockerfile.cnb-x86` 只包含公开工具链（apt + rustup 1.29.4 + Rust 1.100.1 + NDK r27c），全部 HTTPS + 哈希锚定，**零私钥、零华为源、零 PII**。
+- `docker/Dockerfile.cnb-x86` 只包含公开工具链（apt + rustup 1.29.4 + Rust 1.100.1 + NDK r27c），**零私钥、零华为源、零 PII**。rustup / NDK 等第三方下载一律 HTTPS + 哈希锚定（rustup-init SHA-256、NDK SHA-1 + Pkg.Revision）；apt 因裸 `ubuntu:24.04` 基础镜像无 CA 证书、HTTPS 引导存在鸡生蛋死锁，改走 ubuntu 官方默认 HTTP 源并依赖 apt 的 GPG 签名校验包完整性（传输层 HTTP 不削弱供应链完整性）。
