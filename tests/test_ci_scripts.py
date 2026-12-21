@@ -253,6 +253,83 @@ class TestResolveUpstream(unittest.TestCase):
             self.assertEqual(found["release_tag"], tag)
             self.assertEqual(found["kernel_pixel_tag"], "2026120600")
 
+    def test_manifest_fetch_prefers_raw_github_and_survives_api_rate_limit(self):
+        rev = "ad001e00dbff489978f005bb722dd38fed9f87a6"
+        xml = SAMPLE_MANIFEST_618.format(rev=rev)
+        calls = []
+
+        def fake_http_get(url, headers=None, allow_404=False):
+            calls.append(url)
+            if "api.github.com" in url:
+                raise RuntimeError("HTTP 403 rate limit exceeded")
+            return 200, xml
+
+        with mock.patch.object(resolve_upstream, "http_get", side_effect=fake_http_get):
+            got = resolve_upstream.fetch_manifest_laguna_rev("2026121600")
+        self.assertEqual(got, rev)
+        self.assertTrue(calls)
+        self.assertIn("raw.githubusercontent.com/GrapheneOS/platform_manifest/refs/tags/2026121600/default.xml", calls[0])
+        self.assertFalse(any("api.github.com" in u for u in calls))
+
+    def test_deref_tag_sha_uses_git_ls_remote_without_github_api(self):
+        peeled = "5871912171b8997ef808c48d019db4203bd2cf06"
+        tag_obj = "92cf4c31491b85da6e18899fa82082200eb14675"
+
+        def fake_http_get(url, headers=None, allow_404=False):
+            raise AssertionError(f"unexpected HTTP call: {url}")
+
+        def fake_run_bounded(cmd, *, timeout, cwd=None, capture_output=False):
+            self.assertIn("ls-remote", cmd)
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=f"{tag_obj}\trefs/tags/2026121600\n{peeled}\trefs/tags/2026121600^{{}}\n",
+                stderr="",
+            )
+
+        with (
+            mock.patch.object(resolve_upstream, "http_get", side_effect=fake_http_get),
+            mock.patch.object(resolve_upstream, "run_bounded", side_effect=fake_run_bounded),
+        ):
+            self.assertEqual(
+                resolve_upstream.deref_tag_sha("GrapheneOS/kernel_pixel", "2026121600"),
+                peeled,
+            )
+
+    def test_list_prior_manifest_tags_falls_back_to_git_ls_remote(self):
+        out = (
+            "1" * 40 + "\trefs/tags/2026121600\n"
+            "2" * 40 + "\trefs/tags/2026121200\n"
+            "3" * 40 + "\trefs/tags/2026120400\n"
+            "4" * 40 + "\trefs/tags/TQ3A.230605.012.2023061400\n"
+        )
+
+        def fake_http_get(url, headers=None, allow_404=False):
+            raise RuntimeError("HTTP 403 rate limit exceeded")
+
+        def fake_run_bounded(cmd, *, timeout, cwd=None, capture_output=False):
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        with (
+            mock.patch.object(resolve_upstream, "http_get", side_effect=fake_http_get),
+            mock.patch.object(resolve_upstream, "run_bounded", side_effect=fake_run_bounded),
+        ):
+            tags = resolve_upstream.list_prior_manifest_tags("2026121600", limit=10)
+        self.assertEqual(tags, ["2026121200", "2026120400"])
+
+    def test_release_lookups_fail_closed_but_survive_github_api_rate_limit(self):
+        def rate_limited(*args, **kwargs):
+            raise RuntimeError("HTTP 403 rate limit exceeded")
+
+        with mock.patch.object(resolve_upstream, "http_get", side_effect=rate_limited):
+            # Must not raise: CNB build has no GITHUB_TOKEN, so dedup checks must
+            # degrade to "not found" (fail-closed -> build proceeds) instead of crash.
+            self.assertFalse(resolve_upstream.release_exists("o/r", "tag", "a" * 40, "b" * 40, "c" * 40))
+            self.assertIsNone(
+                resolve_upstream.find_reusable_release("o/r", "b" * 40, "a" * 40, "32767", "12345678")
+            )
+            self.assertEqual(resolve_upstream.fetch_latest_ksu_release(), "unknown")
+
     def test_ksu_version_validation_rejects_unicode_digits(self):
         self.assertTrue(resolve_upstream.is_valid_ksu_version("32767"))
         self.assertFalse(resolve_upstream.is_valid_ksu_version("32767²"))

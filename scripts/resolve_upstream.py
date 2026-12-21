@@ -26,6 +26,8 @@ import hashlib
 import json
 import os
 import re
+import signal
+import subprocess
 import sys
 import time
 import urllib.error
@@ -109,6 +111,74 @@ def release_assets_complete(rel: dict, min_assets: int = 11) -> bool:
         if size <= 0:
             return False
     return True
+
+
+def run_bounded(
+    cmd: list[str],
+    *,
+    timeout: int,
+    capture_output: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    """Run a subprocess with a hard timeout (own process group so children are killed)."""
+    env = os.environ.copy()
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env.setdefault("GIT_ASKPASS", "/bin/false")
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE if capture_output else None,
+        stderr=subprocess.PIPE if capture_output else None,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=True,
+    )
+    pgid = proc.pid
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout=stdout or "", stderr=stderr or "")
+
+
+def git_ls_remote_tags(repo_url: str, pattern: str, *, timeout: int = 60) -> str | None:
+    """Run `git ls-remote <repo_url> <pattern>` without the GitHub REST API.
+
+    Avoids the shared-IP unauthenticated 60 req/h rate limit that breaks
+    CNB/GitHub CI hosts ("HTTP 403: API rate limit exceeded", CNB #cnb-met-1kac3s1kl).
+    Returns stdout on success, or None when git fails/times out.
+    """
+    try:
+        res = run_bounded(["git", "ls-remote", repo_url, pattern], timeout=timeout)
+    except Exception as exc:
+        print(f"WARN: git ls-remote {repo_url} {pattern} failed: {exc}", file=sys.stderr)
+        return None
+    if res.returncode != 0:
+        err = (res.stderr or "").strip()[:300]
+        print(f"WARN: git ls-remote {repo_url} {pattern} rc={res.returncode}: {err}", file=sys.stderr)
+        return None
+    return res.stdout
 
 
 def http_get(url: str, headers: dict | None = None, allow_404: bool = False):
@@ -207,7 +277,24 @@ def parse_laguna_kernel_rev(xml_text: str, manifest_tag: str) -> str:
 
 
 def fetch_manifest_laguna_rev(manifest_tag: str, allow_404: bool = False) -> str | None:
-    # Use application/vnd.github.raw+json so files > 1 MiB never truncate
+    # Primary: raw.githubusercontent.com serves the exact tag file without the
+    # GitHub REST API rate limit (shared CI IPs hit HTTP 403 very easily).
+    raw_url = f"https://raw.githubusercontent.com/GrapheneOS/platform_manifest/refs/tags/{manifest_tag}/default.xml"
+    try:
+        status, xml_text = http_get(
+            raw_url,
+            headers={"User-Agent": "pixel10-gos-2b-kernel-ci"},
+            allow_404=allow_404,
+        )
+        if status == 404:
+            return None
+        return parse_laguna_kernel_rev(xml_text, manifest_tag)
+    except RuntimeError as raw_err:
+        if allow_404 and "HTTP 404" in str(raw_err):
+            return None
+        print(f"WARN: raw platform_manifest fetch failed ({raw_err}); trying GitHub API", file=sys.stderr)
+
+    # Fallback: GitHub Contents API with raw media type (>1 MiB safe)
     status, xml_text = http_get(
         f"https://api.github.com/repos/GrapheneOS/platform_manifest/contents/default.xml?ref=refs/tags/{manifest_tag}",
         headers=gh_headers(raw=True),
@@ -219,6 +306,37 @@ def fetch_manifest_laguna_rev(manifest_tag: str, allow_404: bool = False) -> str
 
 
 def deref_tag_sha(repo: str, tag: str, allow_404: bool = False) -> str | None:
+    # Primary: git ls-remote resolves annotated/lightweight tags without the
+    # GitHub REST API (avoids shared-IP HTTP 403 rate limits on CI hosts).
+    repo_url = f"https://github.com/{repo}.git"
+    out = git_ls_remote_tags(
+        repo_url,
+        f"refs/tags/{tag}",
+        timeout=60,
+    )
+    if out is not None:
+        peeled = None
+        direct = None
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            sha_candidate, ref = parts[0].strip().lower(), parts[1].strip()
+            if not SHA_RE.match(sha_candidate):
+                continue
+            if ref == f"refs/tags/{tag}^{{}}":
+                peeled = sha_candidate
+            elif ref == f"refs/tags/{tag}":
+                direct = sha_candidate
+        resolved = peeled or direct
+        if resolved:
+            return resolved
+        if not allow_404:
+            # git succeeded but tag absent: mirror API 404 semantics (None)
+            return None
+        return None
+
+    # Fallback: GitHub API
     status, raw = http_get(
         f"https://api.github.com/repos/{repo}/git/ref/tags/{tag}",
         headers=gh_headers(),
@@ -244,17 +362,42 @@ def list_prior_manifest_tags(target_ver: str, limit: int = 10) -> list[str]:
     years = [year] if int(target_ver[4:6]) > 1 else [year, year - 1]
     tags: set[str] = set()
     for y in years:
-        status, raw = http_get(
-            f"https://api.github.com/repos/GrapheneOS/platform_manifest/git/matching-refs/tags/{y}",
-            headers=gh_headers(),
-            allow_404=True,
-        )
-        if status != 200 or not raw.strip():
-            continue
-        for item in json.loads(raw):
-            name = item.get("ref", "").rsplit("/", 1)[-1]
-            if TAG_RE.match(name) and int(name) < int(target_ver):
-                tags.add(name)
+        try:
+            status, raw = http_get(
+                f"https://api.github.com/repos/GrapheneOS/platform_manifest/git/matching-refs/tags/{y}",
+                headers=gh_headers(),
+                allow_404=True,
+            )
+            if status == 200 and raw.strip():
+                for item in json.loads(raw):
+                    name = item.get("ref", "").rsplit("/", 1)[-1]
+                    if TAG_RE.match(name) and int(name) < int(target_ver):
+                        tags.add(name)
+                continue
+        except Exception as exc:
+            print(f"WARN: GitHub API matching-refs failed ({exc}); falling back to git ls-remote", file=sys.stderr)
+
+        # Fallback: git ls-remote --tags avoids GitHub REST API rate limits
+        try:
+            res = run_bounded(
+                [
+                    "git",
+                    "ls-remote",
+                    "--tags",
+                    "https://github.com/GrapheneOS/platform_manifest.git",
+                ],
+                timeout=90,
+            )
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    parts = line.split()
+                    if len(parts) < 2:
+                        continue
+                    name = parts[1].strip().removeprefix("refs/tags/").removesuffix("^{}")
+                    if TAG_RE.match(name) and int(name) < int(target_ver):
+                        tags.add(name)
+        except Exception as exc:
+            print(f"WARN: git ls-remote fallback failed ({exc})", file=sys.stderr)
     return sorted(tags, key=int, reverse=True)[:limit]
 
 
@@ -269,11 +412,15 @@ def find_reusable_release(
     if not repo:
         print("WARN: GITHUB_REPOSITORY is unset; Release reuse lookup is disabled", file=sys.stderr)
         return None
-    status, raw = http_get(
-        f"https://api.github.com/repos/{repo}/releases?per_page=50",
-        headers=gh_headers(),
-        allow_404=True,
-    )
+    try:
+        status, raw = http_get(
+            f"https://api.github.com/repos/{repo}/releases?per_page=50",
+            headers=gh_headers(),
+            allow_404=True,
+        )
+    except Exception as exc:
+        print(f"WARN: Release reuse lookup failed ({exc}); continuing with build", file=sys.stderr)
+        return None
     if status != 200 or not raw.strip():
         return None
 
@@ -392,11 +539,15 @@ def release_exists(
     if not repo:
         print("WARN: GITHUB_REPOSITORY is unset; Release deduplication is disabled", file=sys.stderr)
         return False
-    status, raw = http_get(
-        f"https://api.github.com/repos/{repo}/releases/tags/{tag}",
-        headers=gh_headers(),
-        allow_404=True,
-    )
+    try:
+        status, raw = http_get(
+            f"https://api.github.com/repos/{repo}/releases/tags/{tag}",
+            headers=gh_headers(),
+            allow_404=True,
+        )
+    except Exception as exc:
+        print(f"WARN: Release existence check failed ({exc}); treating as absent", file=sys.stderr)
+        return False
     if status != 200:
         return False
     try:
