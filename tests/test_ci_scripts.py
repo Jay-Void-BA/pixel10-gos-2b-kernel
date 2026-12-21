@@ -581,7 +581,12 @@ class TestSyncManifest(unittest.TestCase):
             subprocess.run(["git", "-C", str(proj), "config", "user.email", "builder@localhost"], check=True)
             subprocess.run(["git", "-C", str(proj), "config", "user.name", "Builder"], check=True)
             subprocess.run(["git", "-C", str(proj), "add", "."], check=True)
-            subprocess.run(["git", "-C", str(proj), "commit", "-qm", "init"], check=True)
+            # CNB sets global commit.gpgsign=true with an author-identity-checking
+            # signer; disable signing for this local fixture repo.
+            subprocess.run(
+                ["git", "-C", str(proj), "-c", "commit.gpgsign=false", "commit", "-qm", "init"],
+                check=True,
+            )
             rev = subprocess.check_output(
                 ["git", "-C", str(proj), "rev-parse", "HEAD"], text=True
             ).strip()
