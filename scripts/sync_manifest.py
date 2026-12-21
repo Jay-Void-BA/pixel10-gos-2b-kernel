@@ -52,14 +52,27 @@ class PermanentSyncError(RuntimeError):
     """Non-retryable sync integrity error (e.g., verified SHA mismatch)."""
 
 
+# CNB kills any stage whose stdout stays silent for 10 minutes
+# ("任务超过(10m0s)没有任何输出而被强制关闭", CNB #cnb-6u0-1kac2ndtf).
+# Long repo sync / prebuilt fetches can legitimately stay quiet for >10 min,
+# so run_bounded emits a periodic heartbeat line while waiting.
+DEFAULT_HEARTBEAT_INTERVAL_SEC = 60.0
+
+
 def run_bounded(
     cmd: list[str],
     *,
     timeout: int,
     cwd: str | None = None,
     capture_output: bool = False,
+    heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL_SEC,
 ) -> subprocess.CompletedProcess[str]:
-    """Run subprocess in its own process group so timeout kills orphan children (e.g. git-remote-https)."""
+    """Run subprocess in its own process group so timeout kills orphan children (e.g. git-remote-https).
+
+    While the child runs, print a flushed heartbeat line every ``heartbeat_interval``
+    seconds (if > 0) so CNB's 10-minute no-output watchdog never kills long quiet
+    steps such as ``repo sync`` of large prebuilts.
+    """
     env = os.environ.copy()
     for key in GIT_LOW_SPEED_ENV_KEYS:
         env.pop(key, None)
@@ -76,8 +89,29 @@ def run_bounded(
         start_new_session=True,
     )
     pgid = proc.pid
+    started = time.monotonic()
+    deadline = started + timeout
+    stdout = ""
+    stderr = ""
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+            wait_for = remaining
+            if heartbeat_interval and heartbeat_interval > 0:
+                wait_for = min(remaining, heartbeat_interval)
+            try:
+                stdout, stderr = proc.communicate(timeout=wait_for)
+                break
+            except subprocess.TimeoutExpired:
+                now = time.monotonic()
+                if deadline - now <= 0:
+                    raise
+                print(
+                    f"[heartbeat] still running ({int(now - started)}s elapsed): {' '.join(cmd)}",
+                    flush=True,
+                )
     except subprocess.TimeoutExpired:
         try:
             os.killpg(pgid, signal.SIGKILL)

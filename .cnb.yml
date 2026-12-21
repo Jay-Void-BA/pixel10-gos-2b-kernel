@@ -531,12 +531,24 @@
                 (cd /tmp/build/work/kernel_pixel && ./tools/bazel shutdown) || true
               fi
               find /tmp/build -name 'signing_key.pem' -delete 2>/dev/null || true
+              if [ -n "${HEARTBEAT_PID:-}" ]; then
+                kill -- -"$HEARTBEAT_PID" 2>/dev/null || kill "$HEARTBEAT_PID" 2>/dev/null || true
+              fi
               rm -rf /tmp/build/work /tmp/build/prebuilt /tmp/build/tmp /tmp/build/artifacts /tmp/build/cargo/registry /tmp/build/cargo/git /tmp/build/pycache /tmp/build/cache /tmp/build/bazelisk || true
               exit "$rc"
             }
             trap cleanup_build_env EXIT
             trap 'exit 143' TERM
             trap 'exit 130' INT
+            # CNB 会在 stage 超过 10 分钟无 stdout 时强制关闭（CNB #cnb-6u0-1kac2ndtf）。
+            # 后台心跳（独立进程组）保证 repo sync / Kleaf 长静默阶段持续有输出。
+            setsid sh -c '
+              while :; do
+                sleep 60
+                printf "[heartbeat] %s stage-build-and-verify still running\n" "$(date -u +%FT%TZ)"
+              done
+            ' &
+            HEARTBEAT_PID=$!
             echo "== 0. 64C/16C 构建资源与 /tmp 空间预检 =="
             nproc || true
             free -h || true
@@ -846,12 +858,24 @@
                 (cd /tmp/build/work/kernel_pixel && ./tools/bazel shutdown) || true
               fi
               find /tmp/build -name 'signing_key.pem' -delete 2>/dev/null || true
+              if [ -n "${HEARTBEAT_PID:-}" ]; then
+                kill -- -"$HEARTBEAT_PID" 2>/dev/null || kill "$HEARTBEAT_PID" 2>/dev/null || true
+              fi
               rm -rf /tmp/build/work /tmp/build/prebuilt /tmp/build/tmp /tmp/build/artifacts /tmp/build/cargo/registry /tmp/build/cargo/git /tmp/build/pycache /tmp/build/cache /tmp/build/bazelisk || true
               exit "$rc"
             }
             trap cleanup_build_env EXIT
             trap 'exit 143' TERM
             trap 'exit 130' INT
+            # CNB 会在 stage 超过 10 分钟无 stdout 时强制关闭（CNB #cnb-6u0-1kac2ndtf）。
+            # 后台心跳（独立进程组）保证 repo sync / Kleaf 长静默阶段持续有输出。
+            setsid sh -c '
+              while :; do
+                sleep 60
+                printf "[heartbeat] %s stage-build-and-verify still running\n" "$(date -u +%FT%TZ)"
+              done
+            ' &
+            HEARTBEAT_PID=$!
             echo "== 0. 64C/16C 构建资源与 /tmp 空间预检 =="
             nproc || true
             free -h || true
@@ -1383,12 +1407,24 @@
                 (cd /tmp/build/work/kernel_pixel && ./tools/bazel shutdown) || true
               fi
               find /tmp/build -name 'signing_key.pem' -delete 2>/dev/null || true
+              if [ -n "${HEARTBEAT_PID:-}" ]; then
+                kill -- -"$HEARTBEAT_PID" 2>/dev/null || kill "$HEARTBEAT_PID" 2>/dev/null || true
+              fi
               rm -rf /tmp/build/work /tmp/build/prebuilt /tmp/build/tmp /tmp/build/artifacts /tmp/build/cargo/registry /tmp/build/cargo/git /tmp/build/pycache /tmp/build/cache /tmp/build/bazelisk || true
               exit "$rc"
             }
             trap cleanup_build_env EXIT
             trap 'exit 143' TERM
             trap 'exit 130' INT
+            # CNB 会在 stage 超过 10 分钟无 stdout 时强制关闭（CNB #cnb-6u0-1kac2ndtf）。
+            # 后台心跳（独立进程组）保证 repo sync / Kleaf 长静默阶段持续有输出。
+            setsid sh -c '
+              while :; do
+                sleep 60
+                printf "[heartbeat] %s stage-build-and-verify still running\n" "$(date -u +%FT%TZ)"
+              done
+            ' &
+            HEARTBEAT_PID=$!
             echo "== 0. 64C/16C 构建资源与 /tmp 空间预检 =="
             nproc || true
             free -h || true

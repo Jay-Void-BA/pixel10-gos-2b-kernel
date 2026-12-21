@@ -484,6 +484,30 @@ class TestSyncManifest(unittest.TestCase):
         self.assertEqual(terminal_prompt, "0")
         self.assertEqual(askpass, "/bin/false")
 
+    def test_run_bounded_emits_periodic_heartbeat_for_quiet_commands(self):
+        import contextlib
+        import io
+        import time as _time
+
+        buf = io.StringIO()
+        t0 = _time.monotonic()
+        with contextlib.redirect_stdout(buf):
+            res = sync_manifest.run_bounded(
+                ["sh", "-c", "sleep 0.7; echo done"],
+                timeout=10,
+                capture_output=True,
+                heartbeat_interval=0.15,
+            )
+        elapsed = _time.monotonic() - t0
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = buf.getvalue()
+        self.assertGreaterEqual(
+            out.count("[heartbeat]"),
+            2,
+            f"expected periodic heartbeat lines for quiet command, got: {out!r}",
+        )
+        self.assertLess(elapsed, 5.0)
+
     def test_run_bounded_kills_grandchild_holding_stdout_without_hanging(self):
         import time as _time
 
@@ -1187,6 +1211,43 @@ class TestRepoShellAntiBrickGuards(unittest.TestCase):
                 r"\bbuild-essential\b",
                 "x86 kernel stage must install build-essential (host cc/gcc/make/libc6-dev)",
             )
+
+    def test_cnb_x86_stage_emits_heartbeat_and_cleans_it_up(self):
+        import re
+
+        cnb_lines = (REPO_ROOT / ".cnb.yml").read_text(encoding="utf-8").splitlines()
+        scripts = []
+        for index, line in enumerate(cnb_lines):
+            if line.strip() != "- name: stage-build-and-verify":
+                continue
+            j = index + 1
+            while j < len(cnb_lines) and not re.match(r"^\s+script: \|\s*$", cnb_lines[j]):
+                j += 1
+            if j >= len(cnb_lines):
+                continue
+            indent = len(cnb_lines[j]) - len(cnb_lines[j].lstrip()) + 2
+            body = []
+            k = j + 1
+            while k < len(cnb_lines):
+                cur = cnb_lines[k]
+                if cur.strip() and (len(cur) - len(cur.lstrip())) < indent:
+                    break
+                body.append(cur[indent:] if cur.strip() else "")
+                k += 1
+            script = "\n".join(body)
+            if "build_muzel.sh" in script:
+                scripts.append(script)
+        self.assertEqual(len(scripts), 3, "expected 3 x86 kernel stage scripts")
+        for script in scripts:
+            # CNB force-closes a stage after 10m with zero stdout; a periodic
+            # heartbeat keeps long quiet phases (repo sync, Kleaf) alive.
+            self.assertIn("HEARTBEAT_PID", script)
+            self.assertRegex(script, r"sleep 60")
+            self.assertRegex(script, r"\[heartbeat\]")
+            # cleanup_build_env must kill the heartbeat subshell so it cannot leak
+            cleanup = script[script.find("cleanup_build_env() {"):script.find("trap cleanup_build_env EXIT")]
+            self.assertIn("HEARTBEAT_PID", cleanup)
+            self.assertIn("kill", cleanup)
 
     def test_workflows_and_cnb_dispatch_hardening_guards(self):
         build_wf = (REPO_ROOT / ".github" / "workflows" / "build-muzel-ksu.yml").read_text(encoding="utf-8")
