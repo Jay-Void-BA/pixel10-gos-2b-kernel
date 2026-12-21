@@ -309,9 +309,11 @@ def deref_tag_sha(repo: str, tag: str, allow_404: bool = False) -> str | None:
     # Primary: git ls-remote resolves annotated/lightweight tags without the
     # GitHub REST API (avoids shared-IP HTTP 403 rate limits on CI hosts).
     repo_url = f"https://github.com/{repo}.git"
+    # IMPORTANT: use the `*` glob so git also prints the peeled `^{}` line for
+    # annotated tags (exact pattern `refs/tags/X` prints only the tag object).
     out = git_ls_remote_tags(
         repo_url,
-        f"refs/tags/{tag}",
+        f"refs/tags/{tag}*",
         timeout=60,
     )
     if out is not None:

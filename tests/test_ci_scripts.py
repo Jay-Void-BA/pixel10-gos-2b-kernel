@@ -296,6 +296,32 @@ class TestResolveUpstream(unittest.TestCase):
                 peeled,
             )
 
+    def test_deref_tag_sha_globs_peeled_ref_and_never_returns_tag_object_sha(self):
+        tag_obj = "92cf4c31491b85da6e18899fa82082200eb14675"
+        commit_sha = "5871912171b8997ef808c48d019db4203bd2cf06"
+        seen = []
+
+        def fake_run_bounded(cmd, *, timeout, cwd=None, capture_output=False):
+            seen.append(cmd[-1])
+            # Real git ls-remote with exact pattern `refs/tags/X` only prints the
+            # annotated tag object; only the glob `refs/tags/X*` (or `^{}`)
+            # returns the peeled commit line. Simulate that exactly.
+            pattern = cmd[-1]
+            if pattern.endswith("^{}"):
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_sha}\trefs/tags/2026121600^{{}}\n", stderr="")
+            if pattern.endswith("*"):
+                return subprocess.CompletedProcess(
+                    cmd, 0,
+                    stdout=f"{tag_obj}\trefs/tags/2026121600\n{commit_sha}\trefs/tags/2026121600^{{}}\n",
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{tag_obj}\trefs/tags/2026121600\n", stderr="")
+
+        with mock.patch.object(resolve_upstream, "run_bounded", side_effect=fake_run_bounded):
+            got = resolve_upstream.deref_tag_sha("GrapheneOS/kernel_pixel", "2026121600")
+        self.assertEqual(got, commit_sha)
+        self.assertTrue(any(pat.endswith("*") for pat in seen), f"expected glob pattern, saw {seen}")
+
     def test_list_prior_manifest_tags_falls_back_to_git_ls_remote(self):
         out = (
             "1" * 40 + "\trefs/tags/2026121600\n"
