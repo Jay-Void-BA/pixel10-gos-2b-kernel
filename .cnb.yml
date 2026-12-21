@@ -4,28 +4,34 @@
 # 不配置任何自动触发事件键，只暴露 API / 页面手动触发入口。
 #
 # 配额形态（方案一：CNB 极速验证 + GitHub Actions 唯一 SLSA 正式发版）：
-#   * api_trigger_build_devpool（ARM64 16 核）/ api_trigger_build_devpool_kernel_x86（AMD64 64 核/128G）
+#   * api_trigger_build_devpool（ARM64 4 核）/ api_trigger_build_devpool_kernel_x86（AMD64 64 核/128G）
 #       —— 含 services: [vscode]，消耗 1600h 开发池，跑完即停即删；
-#   * api_trigger_build_cipool（ARM64 16 核）/ api_trigger_build_cipool_kernel_x86（AMD64 16 核）
+#   * api_trigger_build_cipool（ARM64 4 核）/ api_trigger_build_cipool_kernel_x86（AMD64 16 核）
 #       —— 无 vscode，消耗 160h 构建池（内核保底 16 核防 160h 池被瞬间耗尽）；
-#   * web_trigger_build（ARM64 16 核）/ web_trigger_build_kernel_x86（AMD64 64 核/128G）
-#       —— 页面手动触发，无 vscode。
+#   * web_trigger_build（ARM64 4 核）/ web_trigger_build_kernel_x86（AMD64 16 核）
+#       —— 页面手动触发，无 vscode（x86 内核降为 16 核避免单次消耗 160h 池过多）。
 #
 # 任务隔离：CNB 不同 stage 之间仅共享 /workspace。每个 Pipeline 只设 2 个业务 stage：
 #   1) stage-build-and-verify   自包含完成工具安装、ci-lint 全量检查或完整 Kleaf 构建与产物校验；
 #   2) stage-workspace-hygiene  最后把 /workspace 恢复为 git status --porcelain 为空的干净状态，
 #                               防止 git-backup 因构建残留持续膨胀。
+#   注意：stage 数量固定为 2 是跨文件契约（cnb-first-dispatch.yml 的 expected_stages=2，
+#   cnb-dispatch.sh 按 stage-* 统计并要求全量 success）；不引入 endStages，避免状态 API 不返回
+#   清理 stage 导致业务 stage 计数不足而被误判失败。
+#   其它 1.md 参考项的取舍：不使用 YAML anchors/merge key（保持文本可审计与漂移测试可靠）；
+#   不引入自定义 Dockerfile/镜像缓存（维持官方 ubuntu:24.04 统一基线与零外部凭据）；
+#   不通过 imports 注入 GitHub 只读 Token（CNB 仅做无凭据 lint/编译验签，匿名限流由脚本重试兜底）。
 #
 # 目录隔离：KernelSU / kernel_pixel 源码、Android NDK、Rust/Cargo 缓存、Kleaf 输出与
 # 打包产物全部位于 /tmp/build（/workspace 之外）；基础镜像统一使用官方 ubuntu:24.04。
 
 "**":
 
-  # 1600h 开发池：ARM64 16 核 + vscode，执行与 GitHub ci-lint 完全对齐的完整检查套件
+  # 1600h 开发池：ARM64 4 核 + vscode，执行与 GitHub ci-lint 完全对齐的完整检查套件
   api_trigger_build_devpool:
     - name: pixel10-kernel-arm64-devpool
       runner:
-        cpus: 16
+        cpus: 4
         tags: cnb:arch:arm64:v8
       services:
         - vscode
@@ -36,6 +42,7 @@
         PYTHONPYCACHEPREFIX: /tmp/build/pycache
       stages:
         - name: stage-build-and-verify
+          timeout: 15m
           script: |
             set -eu
             export DEBIAN_FRONTEND=noninteractive
@@ -43,7 +50,6 @@
             mkdir -p /tmp/build/tmp /tmp/build/pycache
             export TMPDIR=/tmp/build/tmp
             export PYTHONPYCACHEPREFIX=/tmp/build/pycache
-            git config --global --add safe.directory /workspace || true
 
             echo "== 1. 安装 shellcheck / python3 / git / ssh-keygen =="
             if ! command -v shellcheck >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1 || ! command -v ssh-keygen >/dev/null 2>&1 || ! command -v lz4 >/dev/null 2>&1; then
@@ -61,6 +67,8 @@
               fi
               apt-get install -y --no-install-recommends shellcheck python3 git openssh-client lz4 ca-certificates
             fi
+            # ubuntu:24.04 基础镜像不含 git；必须在 apt-get install git 之后配置，否则 exit 127 被 || true 吞掉而失效。
+            git config --global --add safe.directory /workspace || true
 
             echo "== 2. bash -n 与 shellcheck -x =="
             found=0
@@ -228,6 +236,7 @@
 
             echo "stage-build-and-verify 完成"
         - name: stage-workspace-hygiene
+          timeout: 10m
           script: |
             set -eu
             cd /workspace
@@ -249,7 +258,7 @@
   api_trigger_build_cipool:
     - name: pixel10-kernel-arm64-cipool
       runner:
-        cpus: 16
+        cpus: 4
         tags: cnb:arch:arm64:v8
       docker:
         image: ubuntu:24.04
@@ -258,6 +267,7 @@
         PYTHONPYCACHEPREFIX: /tmp/build/pycache
       stages:
         - name: stage-build-and-verify
+          timeout: 15m
           script: |
             set -eu
             export DEBIAN_FRONTEND=noninteractive
@@ -265,7 +275,6 @@
             mkdir -p /tmp/build/tmp /tmp/build/pycache
             export TMPDIR=/tmp/build/tmp
             export PYTHONPYCACHEPREFIX=/tmp/build/pycache
-            git config --global --add safe.directory /workspace || true
 
             echo "== 1. 安装 shellcheck / python3 / git / ssh-keygen =="
             if ! command -v shellcheck >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1 || ! command -v ssh-keygen >/dev/null 2>&1 || ! command -v lz4 >/dev/null 2>&1; then
@@ -283,6 +292,8 @@
               fi
               apt-get install -y --no-install-recommends shellcheck python3 git openssh-client lz4 ca-certificates
             fi
+            # ubuntu:24.04 基础镜像不含 git；必须在 apt-get install git 之后配置，否则 exit 127 被 || true 吞掉而失效。
+            git config --global --add safe.directory /workspace || true
 
             echo "== 2. bash -n 与 shellcheck -x =="
             found=0
@@ -450,6 +461,7 @@
 
             echo "stage-build-and-verify 完成"
         - name: stage-workspace-hygiene
+          timeout: 10m
           script: |
             set -eu
             cd /workspace
@@ -499,15 +511,11 @@
         BAZEL_JOBS: "24"
         CARGO_BUILD_JOBS: "8"
         ZSTD_NBTHREADS: "8"
-        INPUT_KERNEL_TAG: ""
-        INPUT_KERNEL_SHA: ""
-        INPUT_KSU_SHA: "fdd2012b811825045f757d6dc502707558f140f7"
-        INPUT_KSU_VERSION: "32767"
-        INPUT_FORCE_BUILD: "false"
         ANDROID_NDK_HOME: /tmp/build/ndk/27.2.12479018
         ANDROID_NDK_ROOT: /tmp/build/ndk/27.2.12479018
       stages:
         - name: stage-build-and-verify
+          timeout: 80m
           script: |
             set -eu
             export DEBIAN_FRONTEND=noninteractive
@@ -520,9 +528,11 @@
             export PATH="/tmp/build/cargo/bin:$PATH"
             export RUNNER_TEMP=/tmp/build
             export RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.100.1}"
-            export BAZEL_JOBS="${BAZEL_JOBS:-16}"
+            export BAZEL_JOBS="${BAZEL_JOBS:-8}"
             export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
             export ZSTD_NBTHREADS="${ZSTD_NBTHREADS:-8}"
+            export GIT_HTTP_LOW_SPEED_LIMIT=10240
+            export GIT_HTTP_LOW_SPEED_TIME=120
             cleanup_build_env() {
               rc=$?
               trap - EXIT
@@ -532,9 +542,9 @@
               fi
               find /tmp/build -name 'signing_key.pem' -delete 2>/dev/null || true
               if [ -n "${HEARTBEAT_PID:-}" ]; then
-                kill -- -"$HEARTBEAT_PID" 2>/dev/null || kill "$HEARTBEAT_PID" 2>/dev/null || true
+                kill -TERM -"$HEARTBEAT_PID" 2>/dev/null || { pkill -TERM -P "$HEARTBEAT_PID" 2>/dev/null; kill -TERM "$HEARTBEAT_PID" 2>/dev/null; } || true
               fi
-              rm -rf /tmp/build/work /tmp/build/prebuilt /tmp/build/tmp /tmp/build/artifacts /tmp/build/cargo/registry /tmp/build/cargo/git /tmp/build/pycache /tmp/build/cache /tmp/build/bazelisk || true
+              rm -rf /tmp/build /root/.cache/bazel || true
               exit "$rc"
             }
             trap cleanup_build_env EXIT
@@ -542,17 +552,17 @@
             trap 'exit 130' INT
             # CNB 会在 stage 超过 10 分钟无 stdout 时强制关闭（CNB #cnb-6u0-1kac2ndtf）。
             # 后台心跳（独立进程组）保证 repo sync / Kleaf 长静默阶段持续有输出。
-            setsid sh -c '
-              while :; do
-                sleep 60
-                printf "[heartbeat] %s stage-build-and-verify still running\n" "$(date -u +%FT%TZ)"
-              done
-            ' &
+            HEARTBEAT_CMD='i=0; while [ "$i" -lt 80 ]; do sleep 60; i=$((i + 1)); printf "[heartbeat] %s stage-build-and-verify still running\n" "$(date -u +%FT%TZ)"; done'
+            if command -v setsid >/dev/null 2>&1; then
+              setsid sh -c "$HEARTBEAT_CMD" &
+            else
+              sh -c "$HEARTBEAT_CMD" &
+            fi
             HEARTBEAT_PID=$!
             echo "== 0. 64C/16C 构建资源与 /tmp 空间预检 =="
             nproc || true
             free -h || true
-            df -h /tmp || true
+            df -hT / /tmp || true
             mount | grep ' /tmp ' || true
             TMP_AVAIL_KB="$(df -Pk /tmp | awk 'NR==2 {print $4}')"
             case "$TMP_AVAIL_KB" in
@@ -581,7 +591,7 @@
             apt-get install -y --no-install-recommends \
               repo rsync lz4 zstd cpio kmod openssl binutils android-sdk-libsparse-utils \
               bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
-              openssh-client sudo build-essential pkg-config
+              openssh-client sudo build-essential pkg-config procps
             repo --version
             # ubuntu:24.04 基础镜像不含 git；git config 必须在 apt-get install git 之后执行，
             # 否则 set -eu 下会以 exit 127 立即中止（CNB #50637192965 根因）。
@@ -605,10 +615,13 @@
 
             echo "== 3. Rust 1.100.1（RUSTUP_HOME/CARGO_HOME 均位于 /tmp/build）=="
             if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
-              curl --proto '=https' --tlsv1.2 -sSf --retry 3 -o /tmp/build/rustup-init.sh https://sh.rustup.rs
-              sh /tmp/build/rustup-init.sh -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+              curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --connect-timeout 20 --max-time 600 --retry 3 --retry-delay 2 --retry-all-errors -o /tmp/build/rustup-init https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init
+              echo "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13  /tmp/build/rustup-init" | sha256sum -c -
+              chmod +x /tmp/build/rustup-init
+              /tmp/build/rustup-init -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+              rm -f /tmp/build/rustup-init
             fi
-            rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+            rustup toolchain list | grep -q "^${RUST_TOOLCHAIN}-" || rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
             rustup target add --toolchain "$RUST_TOOLCHAIN" aarch64-linux-android
             rustc --version
             cargo --version
@@ -618,11 +631,14 @@
             if [ ! -d "$NDK_DIR" ]; then
               rm -rf /tmp/build/ndk
               mkdir -p /tmp/build/ndk
-              curl -fL --retry 3 --retry-delay 2 -o /tmp/build/android-ndk-r27c-linux.zip https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+              curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 20 --max-time 900 --retry 3 --retry-delay 2 --retry-all-errors -o /tmp/build/android-ndk-r27c-linux.zip https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+              echo "090e8083a715fdb1a3e402d0763c388abb03fb4e  /tmp/build/android-ndk-r27c-linux.zip" | sha1sum -c -
               unzip -q /tmp/build/android-ndk-r27c-linux.zip -d /tmp/build/ndk
               mv /tmp/build/ndk/android-ndk-r27c "$NDK_DIR"
               rm -f /tmp/build/android-ndk-r27c-linux.zip
             fi
+            [ -f "$NDK_DIR/source.properties" ] || { echo "ERROR: NDK source.properties 缺失：$NDK_DIR" >&2; exit 1; }
+            grep -q '^Pkg\.Revision = 27\.2\.12479018$' "$NDK_DIR/source.properties"
             export ANDROID_NDK_HOME="$NDK_DIR"
             export ANDROID_NDK_ROOT="$NDK_DIR"
             "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version
@@ -698,8 +714,7 @@
             fi
             mkdir -p "$PREBUILT/ksu_src"
             cp -aL "$KSU_DIR/kernel" "$PREBUILT/ksu_src/kernel"
-            chmod +x /workspace/scripts/build_ksuinit.sh
-            /workspace/scripts/build_ksuinit.sh "$KSU_DIR" "$PREBUILT/ksuinit-aarch64" "$PREBUILT/ksuinit_meta.txt"
+            bash /workspace/scripts/build_ksuinit.sh "$KSU_DIR" "$PREBUILT/ksuinit-aarch64" "$PREBUILT/ksuinit_meta.txt"
             rm -rf "$KSU_DIR" "$CARGO_HOME/registry" "$CARGO_HOME/git"
 
             echo "== 7. 计算官方 prebuilt Image.lz4 SHA-256 锚点 =="
@@ -709,7 +724,7 @@
               *)
                 if [ "${#PREBUILT_KERNEL_REV}" -eq 40 ]; then
                   TMP_IMG=/tmp/build/official_Image.lz4
-                  curl --retry 3 --retry-delay 2 --retry-all-errors -fsSL -o "$TMP_IMG" "https://raw.githubusercontent.com/GrapheneOS/device_google_laguna-kernels_6.18/$PREBUILT_KERNEL_REV/grapheneos/muzel/Image.lz4"
+                  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 20 --max-time 600 --retry 3 --retry-delay 2 --retry-all-errors -fsSL -o "$TMP_IMG" "https://raw.githubusercontent.com/GrapheneOS/device_google_laguna-kernels_6.18/$PREBUILT_KERNEL_REV/grapheneos/muzel/Image.lz4"
                   OFFICIAL_IMAGE_LZ4_SHA256="$(python3 - "$TMP_IMG" <<'PY'
             import hashlib, sys
             path = sys.argv[1]
@@ -754,8 +769,7 @@
 
             echo "== 10. 集成 KernelSU 到 kernel 树并导出符号 =="
             export KSU_ADDED_EXPORTS_FILE=/tmp/build/ksu_added_exports.txt
-            chmod +x /workspace/scripts/integrate_ksu.sh /workspace/scripts/export_ksu_symbols.py /workspace/scripts/patch_ksu_mte.py
-            /workspace/scripts/integrate_ksu.sh "$KERNEL_DIR" "$PREBUILT/ksu_src" "$KSU_VERSION"
+            bash /workspace/scripts/integrate_ksu.sh "$KERNEL_DIR" "$PREBUILT/ksu_src" "$KSU_VERSION"
             rm -rf "$PREBUILT/ksu_src"
 
             echo "== 11. Kleaf 构建 muzel 6.18 内核与已签名模块（受控并发 BAZEL_JOBS=${BAZEL_JOBS} + 内存上限 65%）=="
@@ -774,8 +788,7 @@
             export KSU_META_FILE=/tmp/build/prebuilt/ksuinit_meta.txt
             export FRANKEL_STABLE PREBUILT_KERNEL_REV OFFICIAL_IMAGE_LZ4_SHA256
             export KERNEL_PIXEL_TAG KERNEL_PIXEL_SHA KSU_SHA KSU_VERSION
-            chmod +x /workspace/scripts/verify_and_package.sh
-            /workspace/scripts/verify_and_package.sh "$KERNEL_DIR" /tmp/build/artifacts "$KSU_VERSION" "$PREBUILT/ksuinit-aarch64"
+            bash /workspace/scripts/verify_and_package.sh "$KERNEL_DIR" /tmp/build/artifacts "$KSU_VERSION" "$PREBUILT/ksuinit-aarch64"
             cd /tmp/build/artifacts
             sha256sum -c SHA256SUMS.txt
             if [ -n "$(find . \( -name '*.pem' -o -name '*.key' -o -name '*.pk8' -o -name '*.p12' -o -name '*.jks' -o -name '*.keystore' \) -print -quit)" ]; then
@@ -785,6 +798,7 @@
             ls -lh
             echo "stage-build-and-verify 完成：产物已校验（退出前将自动清理 /tmp/build）"
         - name: stage-workspace-hygiene
+          timeout: 10m
           script: |
             set -eu
             cd /workspace
@@ -823,18 +837,14 @@
         GITHUB_REPOSITORY: "Jay-Void-BA/pixel10-gos-2b-kernel"
         SCRIPTS_DIR: /workspace/scripts
         RUST_TOOLCHAIN: "1.100.1"
-        BAZEL_JOBS: "12"
+        BAZEL_JOBS: "8"
         CARGO_BUILD_JOBS: "8"
         ZSTD_NBTHREADS: "8"
-        INPUT_KERNEL_TAG: ""
-        INPUT_KERNEL_SHA: ""
-        INPUT_KSU_SHA: "fdd2012b811825045f757d6dc502707558f140f7"
-        INPUT_KSU_VERSION: "32767"
-        INPUT_FORCE_BUILD: "false"
         ANDROID_NDK_HOME: /tmp/build/ndk/27.2.12479018
         ANDROID_NDK_ROOT: /tmp/build/ndk/27.2.12479018
       stages:
         - name: stage-build-and-verify
+          timeout: 80m
           script: |
             set -eu
             export DEBIAN_FRONTEND=noninteractive
@@ -847,9 +857,11 @@
             export PATH="/tmp/build/cargo/bin:$PATH"
             export RUNNER_TEMP=/tmp/build
             export RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.100.1}"
-            export BAZEL_JOBS="${BAZEL_JOBS:-16}"
+            export BAZEL_JOBS="${BAZEL_JOBS:-8}"
             export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
             export ZSTD_NBTHREADS="${ZSTD_NBTHREADS:-8}"
+            export GIT_HTTP_LOW_SPEED_LIMIT=10240
+            export GIT_HTTP_LOW_SPEED_TIME=120
             cleanup_build_env() {
               rc=$?
               trap - EXIT
@@ -859,9 +871,9 @@
               fi
               find /tmp/build -name 'signing_key.pem' -delete 2>/dev/null || true
               if [ -n "${HEARTBEAT_PID:-}" ]; then
-                kill -- -"$HEARTBEAT_PID" 2>/dev/null || kill "$HEARTBEAT_PID" 2>/dev/null || true
+                kill -TERM -"$HEARTBEAT_PID" 2>/dev/null || { pkill -TERM -P "$HEARTBEAT_PID" 2>/dev/null; kill -TERM "$HEARTBEAT_PID" 2>/dev/null; } || true
               fi
-              rm -rf /tmp/build/work /tmp/build/prebuilt /tmp/build/tmp /tmp/build/artifacts /tmp/build/cargo/registry /tmp/build/cargo/git /tmp/build/pycache /tmp/build/cache /tmp/build/bazelisk || true
+              rm -rf /tmp/build /root/.cache/bazel || true
               exit "$rc"
             }
             trap cleanup_build_env EXIT
@@ -869,17 +881,17 @@
             trap 'exit 130' INT
             # CNB 会在 stage 超过 10 分钟无 stdout 时强制关闭（CNB #cnb-6u0-1kac2ndtf）。
             # 后台心跳（独立进程组）保证 repo sync / Kleaf 长静默阶段持续有输出。
-            setsid sh -c '
-              while :; do
-                sleep 60
-                printf "[heartbeat] %s stage-build-and-verify still running\n" "$(date -u +%FT%TZ)"
-              done
-            ' &
+            HEARTBEAT_CMD='i=0; while [ "$i" -lt 80 ]; do sleep 60; i=$((i + 1)); printf "[heartbeat] %s stage-build-and-verify still running\n" "$(date -u +%FT%TZ)"; done'
+            if command -v setsid >/dev/null 2>&1; then
+              setsid sh -c "$HEARTBEAT_CMD" &
+            else
+              sh -c "$HEARTBEAT_CMD" &
+            fi
             HEARTBEAT_PID=$!
             echo "== 0. 64C/16C 构建资源与 /tmp 空间预检 =="
             nproc || true
             free -h || true
-            df -h /tmp || true
+            df -hT / /tmp || true
             mount | grep ' /tmp ' || true
             TMP_AVAIL_KB="$(df -Pk /tmp | awk 'NR==2 {print $4}')"
             case "$TMP_AVAIL_KB" in
@@ -908,7 +920,7 @@
             apt-get install -y --no-install-recommends \
               repo rsync lz4 zstd cpio kmod openssl binutils android-sdk-libsparse-utils \
               bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
-              openssh-client sudo build-essential pkg-config
+              openssh-client sudo build-essential pkg-config procps
             repo --version
             # ubuntu:24.04 基础镜像不含 git；git config 必须在 apt-get install git 之后执行，
             # 否则 set -eu 下会以 exit 127 立即中止（CNB #50637192965 根因）。
@@ -932,10 +944,13 @@
 
             echo "== 3. Rust 1.100.1（RUSTUP_HOME/CARGO_HOME 均位于 /tmp/build）=="
             if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
-              curl --proto '=https' --tlsv1.2 -sSf --retry 3 -o /tmp/build/rustup-init.sh https://sh.rustup.rs
-              sh /tmp/build/rustup-init.sh -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+              curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --connect-timeout 20 --max-time 600 --retry 3 --retry-delay 2 --retry-all-errors -o /tmp/build/rustup-init https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init
+              echo "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13  /tmp/build/rustup-init" | sha256sum -c -
+              chmod +x /tmp/build/rustup-init
+              /tmp/build/rustup-init -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+              rm -f /tmp/build/rustup-init
             fi
-            rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+            rustup toolchain list | grep -q "^${RUST_TOOLCHAIN}-" || rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
             rustup target add --toolchain "$RUST_TOOLCHAIN" aarch64-linux-android
             rustc --version
             cargo --version
@@ -945,11 +960,14 @@
             if [ ! -d "$NDK_DIR" ]; then
               rm -rf /tmp/build/ndk
               mkdir -p /tmp/build/ndk
-              curl -fL --retry 3 --retry-delay 2 -o /tmp/build/android-ndk-r27c-linux.zip https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+              curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 20 --max-time 900 --retry 3 --retry-delay 2 --retry-all-errors -o /tmp/build/android-ndk-r27c-linux.zip https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+              echo "090e8083a715fdb1a3e402d0763c388abb03fb4e  /tmp/build/android-ndk-r27c-linux.zip" | sha1sum -c -
               unzip -q /tmp/build/android-ndk-r27c-linux.zip -d /tmp/build/ndk
               mv /tmp/build/ndk/android-ndk-r27c "$NDK_DIR"
               rm -f /tmp/build/android-ndk-r27c-linux.zip
             fi
+            [ -f "$NDK_DIR/source.properties" ] || { echo "ERROR: NDK source.properties 缺失：$NDK_DIR" >&2; exit 1; }
+            grep -q '^Pkg\.Revision = 27\.2\.12479018$' "$NDK_DIR/source.properties"
             export ANDROID_NDK_HOME="$NDK_DIR"
             export ANDROID_NDK_ROOT="$NDK_DIR"
             "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version
@@ -1025,8 +1043,7 @@
             fi
             mkdir -p "$PREBUILT/ksu_src"
             cp -aL "$KSU_DIR/kernel" "$PREBUILT/ksu_src/kernel"
-            chmod +x /workspace/scripts/build_ksuinit.sh
-            /workspace/scripts/build_ksuinit.sh "$KSU_DIR" "$PREBUILT/ksuinit-aarch64" "$PREBUILT/ksuinit_meta.txt"
+            bash /workspace/scripts/build_ksuinit.sh "$KSU_DIR" "$PREBUILT/ksuinit-aarch64" "$PREBUILT/ksuinit_meta.txt"
             rm -rf "$KSU_DIR" "$CARGO_HOME/registry" "$CARGO_HOME/git"
 
             echo "== 7. 计算官方 prebuilt Image.lz4 SHA-256 锚点 =="
@@ -1036,7 +1053,7 @@
               *)
                 if [ "${#PREBUILT_KERNEL_REV}" -eq 40 ]; then
                   TMP_IMG=/tmp/build/official_Image.lz4
-                  curl --retry 3 --retry-delay 2 --retry-all-errors -fsSL -o "$TMP_IMG" "https://raw.githubusercontent.com/GrapheneOS/device_google_laguna-kernels_6.18/$PREBUILT_KERNEL_REV/grapheneos/muzel/Image.lz4"
+                  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 20 --max-time 600 --retry 3 --retry-delay 2 --retry-all-errors -fsSL -o "$TMP_IMG" "https://raw.githubusercontent.com/GrapheneOS/device_google_laguna-kernels_6.18/$PREBUILT_KERNEL_REV/grapheneos/muzel/Image.lz4"
                   OFFICIAL_IMAGE_LZ4_SHA256="$(python3 - "$TMP_IMG" <<'PY'
             import hashlib, sys
             path = sys.argv[1]
@@ -1081,8 +1098,7 @@
 
             echo "== 10. 集成 KernelSU 到 kernel 树并导出符号 =="
             export KSU_ADDED_EXPORTS_FILE=/tmp/build/ksu_added_exports.txt
-            chmod +x /workspace/scripts/integrate_ksu.sh /workspace/scripts/export_ksu_symbols.py /workspace/scripts/patch_ksu_mte.py
-            /workspace/scripts/integrate_ksu.sh "$KERNEL_DIR" "$PREBUILT/ksu_src" "$KSU_VERSION"
+            bash /workspace/scripts/integrate_ksu.sh "$KERNEL_DIR" "$PREBUILT/ksu_src" "$KSU_VERSION"
             rm -rf "$PREBUILT/ksu_src"
 
             echo "== 11. Kleaf 构建 muzel 6.18 内核与已签名模块（受控并发 BAZEL_JOBS=${BAZEL_JOBS} + 内存上限 65%）=="
@@ -1101,8 +1117,7 @@
             export KSU_META_FILE=/tmp/build/prebuilt/ksuinit_meta.txt
             export FRANKEL_STABLE PREBUILT_KERNEL_REV OFFICIAL_IMAGE_LZ4_SHA256
             export KERNEL_PIXEL_TAG KERNEL_PIXEL_SHA KSU_SHA KSU_VERSION
-            chmod +x /workspace/scripts/verify_and_package.sh
-            /workspace/scripts/verify_and_package.sh "$KERNEL_DIR" /tmp/build/artifacts "$KSU_VERSION" "$PREBUILT/ksuinit-aarch64"
+            bash /workspace/scripts/verify_and_package.sh "$KERNEL_DIR" /tmp/build/artifacts "$KSU_VERSION" "$PREBUILT/ksuinit-aarch64"
             cd /tmp/build/artifacts
             sha256sum -c SHA256SUMS.txt
             if [ -n "$(find . \( -name '*.pem' -o -name '*.key' -o -name '*.pk8' -o -name '*.p12' -o -name '*.jks' -o -name '*.keystore' \) -print -quit)" ]; then
@@ -1112,6 +1127,7 @@
             ls -lh
             echo "stage-build-and-verify 完成：产物已校验（退出前将自动清理 /tmp/build）"
         - name: stage-workspace-hygiene
+          timeout: 10m
           script: |
             set -eu
             cd /workspace
@@ -1129,11 +1145,11 @@
               exit 1
             fi
             echo "workspace 干净：git status --porcelain 为空"
-  # 页面手动触发：ARM64 16 核、无 vscode，与 cipool 相同的完整 ci-lint 套件
+  # 页面手动触发：ARM64 4 核、无 vscode，与 cipool 相同的完整 ci-lint 套件
   web_trigger_build:
     - name: pixel10-kernel-arm64-web
       runner:
-        cpus: 16
+        cpus: 4
         tags: cnb:arch:arm64:v8
       docker:
         image: ubuntu:24.04
@@ -1142,6 +1158,7 @@
         PYTHONPYCACHEPREFIX: /tmp/build/pycache
       stages:
         - name: stage-build-and-verify
+          timeout: 15m
           script: |
             set -eu
             export DEBIAN_FRONTEND=noninteractive
@@ -1149,7 +1166,6 @@
             mkdir -p /tmp/build/tmp /tmp/build/pycache
             export TMPDIR=/tmp/build/tmp
             export PYTHONPYCACHEPREFIX=/tmp/build/pycache
-            git config --global --add safe.directory /workspace || true
 
             echo "== 1. 安装 shellcheck / python3 / git / ssh-keygen =="
             if ! command -v shellcheck >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1 || ! command -v ssh-keygen >/dev/null 2>&1 || ! command -v lz4 >/dev/null 2>&1; then
@@ -1167,6 +1183,8 @@
               fi
               apt-get install -y --no-install-recommends shellcheck python3 git openssh-client lz4 ca-certificates
             fi
+            # ubuntu:24.04 基础镜像不含 git；必须在 apt-get install git 之后配置，否则 exit 127 被 || true 吞掉而失效。
+            git config --global --add safe.directory /workspace || true
 
             echo "== 2. bash -n 与 shellcheck -x =="
             found=0
@@ -1334,6 +1352,7 @@
 
             echo "stage-build-and-verify 完成"
         - name: stage-workspace-hygiene
+          timeout: 10m
           script: |
             set -eu
             cd /workspace
@@ -1351,11 +1370,11 @@
               exit 1
             fi
             echo "workspace 干净：git status --porcelain 为空"
-  # 页面手动触发：x86_64 64 核/128G、无 vscode，完整内核极速验证构建
+  # 页面手动触发：x86_64 16 核/32G、无 vscode，完整内核验证构建（与 cipool 对齐，避免单次烧穿 160h 池）
   web_trigger_build_kernel_x86:
     - name: pixel10-kernel-x86-web
       runner:
-        cpus: 64
+        cpus: 16
         tags: cnb:arch:amd64
       docker:
         image: ubuntu:24.04
@@ -1372,18 +1391,14 @@
         GITHUB_REPOSITORY: "Jay-Void-BA/pixel10-gos-2b-kernel"
         SCRIPTS_DIR: /workspace/scripts
         RUST_TOOLCHAIN: "1.100.1"
-        BAZEL_JOBS: "24"
+        BAZEL_JOBS: "8"
         CARGO_BUILD_JOBS: "8"
         ZSTD_NBTHREADS: "8"
-        INPUT_KERNEL_TAG: ""
-        INPUT_KERNEL_SHA: ""
-        INPUT_KSU_SHA: "fdd2012b811825045f757d6dc502707558f140f7"
-        INPUT_KSU_VERSION: "32767"
-        INPUT_FORCE_BUILD: "false"
         ANDROID_NDK_HOME: /tmp/build/ndk/27.2.12479018
         ANDROID_NDK_ROOT: /tmp/build/ndk/27.2.12479018
       stages:
         - name: stage-build-and-verify
+          timeout: 80m
           script: |
             set -eu
             export DEBIAN_FRONTEND=noninteractive
@@ -1396,9 +1411,11 @@
             export PATH="/tmp/build/cargo/bin:$PATH"
             export RUNNER_TEMP=/tmp/build
             export RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.100.1}"
-            export BAZEL_JOBS="${BAZEL_JOBS:-16}"
+            export BAZEL_JOBS="${BAZEL_JOBS:-8}"
             export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
             export ZSTD_NBTHREADS="${ZSTD_NBTHREADS:-8}"
+            export GIT_HTTP_LOW_SPEED_LIMIT=10240
+            export GIT_HTTP_LOW_SPEED_TIME=120
             cleanup_build_env() {
               rc=$?
               trap - EXIT
@@ -1408,9 +1425,9 @@
               fi
               find /tmp/build -name 'signing_key.pem' -delete 2>/dev/null || true
               if [ -n "${HEARTBEAT_PID:-}" ]; then
-                kill -- -"$HEARTBEAT_PID" 2>/dev/null || kill "$HEARTBEAT_PID" 2>/dev/null || true
+                kill -TERM -"$HEARTBEAT_PID" 2>/dev/null || { pkill -TERM -P "$HEARTBEAT_PID" 2>/dev/null; kill -TERM "$HEARTBEAT_PID" 2>/dev/null; } || true
               fi
-              rm -rf /tmp/build/work /tmp/build/prebuilt /tmp/build/tmp /tmp/build/artifacts /tmp/build/cargo/registry /tmp/build/cargo/git /tmp/build/pycache /tmp/build/cache /tmp/build/bazelisk || true
+              rm -rf /tmp/build /root/.cache/bazel || true
               exit "$rc"
             }
             trap cleanup_build_env EXIT
@@ -1418,17 +1435,17 @@
             trap 'exit 130' INT
             # CNB 会在 stage 超过 10 分钟无 stdout 时强制关闭（CNB #cnb-6u0-1kac2ndtf）。
             # 后台心跳（独立进程组）保证 repo sync / Kleaf 长静默阶段持续有输出。
-            setsid sh -c '
-              while :; do
-                sleep 60
-                printf "[heartbeat] %s stage-build-and-verify still running\n" "$(date -u +%FT%TZ)"
-              done
-            ' &
+            HEARTBEAT_CMD='i=0; while [ "$i" -lt 80 ]; do sleep 60; i=$((i + 1)); printf "[heartbeat] %s stage-build-and-verify still running\n" "$(date -u +%FT%TZ)"; done'
+            if command -v setsid >/dev/null 2>&1; then
+              setsid sh -c "$HEARTBEAT_CMD" &
+            else
+              sh -c "$HEARTBEAT_CMD" &
+            fi
             HEARTBEAT_PID=$!
             echo "== 0. 64C/16C 构建资源与 /tmp 空间预检 =="
             nproc || true
             free -h || true
-            df -h /tmp || true
+            df -hT / /tmp || true
             mount | grep ' /tmp ' || true
             TMP_AVAIL_KB="$(df -Pk /tmp | awk 'NR==2 {print $4}')"
             case "$TMP_AVAIL_KB" in
@@ -1457,7 +1474,7 @@
             apt-get install -y --no-install-recommends \
               repo rsync lz4 zstd cpio kmod openssl binutils android-sdk-libsparse-utils \
               bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
-              openssh-client sudo build-essential pkg-config
+              openssh-client sudo build-essential pkg-config procps
             repo --version
             # ubuntu:24.04 基础镜像不含 git；git config 必须在 apt-get install git 之后执行，
             # 否则 set -eu 下会以 exit 127 立即中止（CNB #50637192965 根因）。
@@ -1481,10 +1498,13 @@
 
             echo "== 3. Rust 1.100.1（RUSTUP_HOME/CARGO_HOME 均位于 /tmp/build）=="
             if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
-              curl --proto '=https' --tlsv1.2 -sSf --retry 3 -o /tmp/build/rustup-init.sh https://sh.rustup.rs
-              sh /tmp/build/rustup-init.sh -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+              curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --connect-timeout 20 --max-time 600 --retry 3 --retry-delay 2 --retry-all-errors -o /tmp/build/rustup-init https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init
+              echo "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13  /tmp/build/rustup-init" | sha256sum -c -
+              chmod +x /tmp/build/rustup-init
+              /tmp/build/rustup-init -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+              rm -f /tmp/build/rustup-init
             fi
-            rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+            rustup toolchain list | grep -q "^${RUST_TOOLCHAIN}-" || rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
             rustup target add --toolchain "$RUST_TOOLCHAIN" aarch64-linux-android
             rustc --version
             cargo --version
@@ -1494,11 +1514,14 @@
             if [ ! -d "$NDK_DIR" ]; then
               rm -rf /tmp/build/ndk
               mkdir -p /tmp/build/ndk
-              curl -fL --retry 3 --retry-delay 2 -o /tmp/build/android-ndk-r27c-linux.zip https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+              curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 20 --max-time 900 --retry 3 --retry-delay 2 --retry-all-errors -o /tmp/build/android-ndk-r27c-linux.zip https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+              echo "090e8083a715fdb1a3e402d0763c388abb03fb4e  /tmp/build/android-ndk-r27c-linux.zip" | sha1sum -c -
               unzip -q /tmp/build/android-ndk-r27c-linux.zip -d /tmp/build/ndk
               mv /tmp/build/ndk/android-ndk-r27c "$NDK_DIR"
               rm -f /tmp/build/android-ndk-r27c-linux.zip
             fi
+            [ -f "$NDK_DIR/source.properties" ] || { echo "ERROR: NDK source.properties 缺失：$NDK_DIR" >&2; exit 1; }
+            grep -q '^Pkg\.Revision = 27\.2\.12479018$' "$NDK_DIR/source.properties"
             export ANDROID_NDK_HOME="$NDK_DIR"
             export ANDROID_NDK_ROOT="$NDK_DIR"
             "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version
@@ -1574,8 +1597,7 @@
             fi
             mkdir -p "$PREBUILT/ksu_src"
             cp -aL "$KSU_DIR/kernel" "$PREBUILT/ksu_src/kernel"
-            chmod +x /workspace/scripts/build_ksuinit.sh
-            /workspace/scripts/build_ksuinit.sh "$KSU_DIR" "$PREBUILT/ksuinit-aarch64" "$PREBUILT/ksuinit_meta.txt"
+            bash /workspace/scripts/build_ksuinit.sh "$KSU_DIR" "$PREBUILT/ksuinit-aarch64" "$PREBUILT/ksuinit_meta.txt"
             rm -rf "$KSU_DIR" "$CARGO_HOME/registry" "$CARGO_HOME/git"
 
             echo "== 7. 计算官方 prebuilt Image.lz4 SHA-256 锚点 =="
@@ -1585,7 +1607,7 @@
               *)
                 if [ "${#PREBUILT_KERNEL_REV}" -eq 40 ]; then
                   TMP_IMG=/tmp/build/official_Image.lz4
-                  curl --retry 3 --retry-delay 2 --retry-all-errors -fsSL -o "$TMP_IMG" "https://raw.githubusercontent.com/GrapheneOS/device_google_laguna-kernels_6.18/$PREBUILT_KERNEL_REV/grapheneos/muzel/Image.lz4"
+                  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 20 --max-time 600 --retry 3 --retry-delay 2 --retry-all-errors -fsSL -o "$TMP_IMG" "https://raw.githubusercontent.com/GrapheneOS/device_google_laguna-kernels_6.18/$PREBUILT_KERNEL_REV/grapheneos/muzel/Image.lz4"
                   OFFICIAL_IMAGE_LZ4_SHA256="$(python3 - "$TMP_IMG" <<'PY'
             import hashlib, sys
             path = sys.argv[1]
@@ -1630,8 +1652,7 @@
 
             echo "== 10. 集成 KernelSU 到 kernel 树并导出符号 =="
             export KSU_ADDED_EXPORTS_FILE=/tmp/build/ksu_added_exports.txt
-            chmod +x /workspace/scripts/integrate_ksu.sh /workspace/scripts/export_ksu_symbols.py /workspace/scripts/patch_ksu_mte.py
-            /workspace/scripts/integrate_ksu.sh "$KERNEL_DIR" "$PREBUILT/ksu_src" "$KSU_VERSION"
+            bash /workspace/scripts/integrate_ksu.sh "$KERNEL_DIR" "$PREBUILT/ksu_src" "$KSU_VERSION"
             rm -rf "$PREBUILT/ksu_src"
 
             echo "== 11. Kleaf 构建 muzel 6.18 内核与已签名模块（受控并发 BAZEL_JOBS=${BAZEL_JOBS} + 内存上限 65%）=="
@@ -1650,8 +1671,7 @@
             export KSU_META_FILE=/tmp/build/prebuilt/ksuinit_meta.txt
             export FRANKEL_STABLE PREBUILT_KERNEL_REV OFFICIAL_IMAGE_LZ4_SHA256
             export KERNEL_PIXEL_TAG KERNEL_PIXEL_SHA KSU_SHA KSU_VERSION
-            chmod +x /workspace/scripts/verify_and_package.sh
-            /workspace/scripts/verify_and_package.sh "$KERNEL_DIR" /tmp/build/artifacts "$KSU_VERSION" "$PREBUILT/ksuinit-aarch64"
+            bash /workspace/scripts/verify_and_package.sh "$KERNEL_DIR" /tmp/build/artifacts "$KSU_VERSION" "$PREBUILT/ksuinit-aarch64"
             cd /tmp/build/artifacts
             sha256sum -c SHA256SUMS.txt
             if [ -n "$(find . \( -name '*.pem' -o -name '*.key' -o -name '*.pk8' -o -name '*.p12' -o -name '*.jks' -o -name '*.keystore' \) -print -quit)" ]; then
@@ -1661,6 +1681,7 @@
             ls -lh
             echo "stage-build-and-verify 完成：产物已校验（退出前将自动清理 /tmp/build）"
         - name: stage-workspace-hygiene
+          timeout: 10m
           script: |
             set -eu
             cd /workspace

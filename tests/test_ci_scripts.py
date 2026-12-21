@@ -1216,7 +1216,9 @@ class TestRepoShellAntiBrickGuards(unittest.TestCase):
         # Must export GITHUB_REPOSITORY for resolve_upstream.py dedup and shutdown Bazel + cleanup /tmp/build
         self.assertEqual(cnb_text.count('GITHUB_REPOSITORY: "Jay-Void-BA/pixel10-gos-2b-kernel"'), 3)
         self.assertGreaterEqual(cnb_text.count('tools/bazel" shutdown || true'), 3)
-        self.assertEqual(cnb_text.count("cpus: 64"), 2)
+        # 仅 devpool x86 保留 64 核；web x86 与 cipool 对齐为 16 核，避免单次烧穿 160h 构建池。
+        self.assertEqual(cnb_text.count("cpus: 64"), 1)
+        self.assertEqual(cnb_text.count("cpus: 4"), 3)
         self.assertEqual(cnb_text.count("        BAZEL_JOBS:"), 3)
         self.assertEqual(cnb_text.count("        CARGO_BUILD_JOBS:"), 3)
         self.assertEqual(cnb_text.count("'--local_ram_resources=HOST_RAM*.65'"), 3)
@@ -1228,6 +1230,77 @@ class TestRepoShellAntiBrickGuards(unittest.TestCase):
         self.assertEqual(cnb_text.count('case "$TMP_AVAIL_KB" in'), 3)
         self.assertNotIn("1600h 开发池：x86_64 16 核", cnb_text)
         self.assertGreaterEqual(cnb_text.count("rm -rf /tmp/build"), 6)
+
+    def test_cnb_yml_stage_scripts_are_in_sync_and_input_defaults_are_present(self):
+        import re
+
+        cnb_lines = (REPO_ROOT / ".cnb.yml").read_text(encoding="utf-8").splitlines()
+
+        def extract(stage_name):
+            scripts = []
+            for index, line in enumerate(cnb_lines):
+                if line.strip() != f"- name: {stage_name}":
+                    continue
+                j = index + 1
+                while j < len(cnb_lines) and not re.match(r"^\s+script: \|\s*$", cnb_lines[j]):
+                    j += 1
+                if j >= len(cnb_lines):
+                    continue
+                indent = len(cnb_lines[j]) - len(cnb_lines[j].lstrip()) + 2
+                body = []
+                k = j + 1
+                while k < len(cnb_lines):
+                    cur = cnb_lines[k]
+                    if cur.strip() and (len(cur) - len(cur.lstrip())) < indent:
+                        break
+                    body.append(cur[indent:] if cur.strip() else "")
+                    k += 1
+                scripts.append("\n".join(body))
+            return scripts
+
+        build_scripts = extract("stage-build-and-verify")
+        hygiene_scripts = extract("stage-workspace-hygiene")
+        self.assertEqual(len(build_scripts), 6, "expected 6 stage-build-and-verify scripts")
+        self.assertEqual(len(hygiene_scripts), 6, "expected 6 stage-workspace-hygiene scripts")
+        x86_scripts = [s for s in build_scripts if "build_muzel.sh" in s]
+        lint_scripts = [s for s in build_scripts if "build_muzel.sh" not in s]
+        self.assertEqual(len(x86_scripts), 3)
+        self.assertEqual(len(lint_scripts), 3)
+        self.assertEqual(len(set(x86_scripts)), 1, "3 x86 stage scripts drifted")
+        self.assertEqual(len(set(lint_scripts)), 1, "3 lint stage scripts drifted")
+        self.assertEqual(len(set(hygiene_scripts)), 1, "6 hygiene stage scripts drifted")
+        cnb_text = "\n".join(cnb_lines)
+        # 每个 pipeline 精确 2 个业务 stage（cnb-first-dispatch.yml 的 expected_stages=2 契约）。
+        self.assertEqual(len(re.findall(r"(?m)^        - name: stage-", cnb_text)), 12)
+        self.assertEqual(
+            set(re.findall(r"(?m)^  (?:api|web)_trigger_[a-z0-9_]+:", cnb_text)),
+            {
+                "  api_trigger_build_devpool:",
+                "  api_trigger_build_cipool:",
+                "  api_trigger_build_devpool_kernel_x86:",
+                "  api_trigger_build_cipool_kernel_x86:",
+                "  web_trigger_build:",
+                "  web_trigger_build_kernel_x86:",
+            },
+        )
+        # 超时与心跳轮次锁定：x86 build 80m（+ hygiene 10m = 90m 轮询窗口），lint 15m，hygiene 10m。
+        self.assertEqual(cnb_text.count("          timeout: 80m"), 3)
+        self.assertEqual(cnb_text.count("          timeout: 15m"), 3)
+        self.assertEqual(cnb_text.count("          timeout: 10m"), 6)
+        self.assertEqual(cnb_text.count('-lt 80 ]; do sleep 60;'), 3)
+        self.assertEqual(cnb_text.count('        BAZEL_JOBS: "24"'), 1)
+        self.assertEqual(cnb_text.count('        BAZEL_JOBS: "8"'), 2)
+        self.assertEqual(cnb_text.count("        cpus: 16"), 2)
+        for key in (
+            "INPUT_KERNEL_TAG",
+            "INPUT_KERNEL_SHA",
+            "INPUT_KSU_SHA",
+            "INPUT_KSU_VERSION",
+            "INPUT_FORCE_BUILD",
+        ):
+            self.assertNotRegex(cnb_text, rf'(?m)^\s+"?{key}"?\s*:', f"static pipeline env {key} must not override trigger params")
+            for script in x86_scripts:
+                self.assertIn(f"{key}:-", script, f"missing ${{{key}:-default}} fallback in x86 stage")
 
     def test_cnb_x86_stage_installs_git_before_git_config(self):
         import re
@@ -1365,7 +1438,8 @@ class TestRepoShellAntiBrickGuards(unittest.TestCase):
         self.assertIn("*assword*)", dispatch_wf)
         self.assertIn("if: always()", dispatch_wf)
         self.assertIn("signing_key.pem", dispatch_wf)
-        # 64C x (5400s + 600s keepAlive) = 384000 core-sec -> dev reserve >= 390000; 16C x 5400s = 86400 -> CI reserve >= 90000
+        # 64C x (80m build + 10m hygiene) = 384000 core-sec -> dev reserve >= 390000;
+        # 16C x (80m build + 10m hygiene) = 86400 core-sec -> CI reserve >= 90000 (within 5400s poll window).
         self.assertIn("'390000'", dispatch_wf)
         self.assertIn("CNB_CI_RESERVE_SEC:", dispatch_wf)
         self.assertIn("'90000'", dispatch_wf)
