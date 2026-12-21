@@ -553,11 +553,6 @@
               echo "ERROR: /tmp 可用空间不足 35 GiB（当前 ${TMP_AVAIL_KB} KiB），中止构建防止爆盘/OOM" >&2
               exit 1
             fi
-            git config --global --add safe.directory /workspace || true
-            git config --global user.name "Kernel Builder"
-            git config --global user.email "builder@localhost"
-            git config --global color.ui false
-
             echo "== 1. 安装构建主机工具 =="
             apt-get update
             if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
@@ -576,6 +571,12 @@
               bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
               openssh-client sudo
             repo --version
+            # ubuntu:24.04 基础镜像不含 git；git config 必须在 apt-get install git 之后执行，
+            # 否则 set -eu 下会以 exit 127 立即中止（CNB #50637192965 根因）。
+            git config --global --add safe.directory /workspace || true
+            git config --global user.name "Kernel Builder"
+            git config --global user.email "builder@localhost"
+            git config --global color.ui false
 
             echo "== 2. 构建前静态预检（bash -n / py_compile）=="
             found=0
@@ -867,11 +868,6 @@
               echo "ERROR: /tmp 可用空间不足 35 GiB（当前 ${TMP_AVAIL_KB} KiB），中止构建防止爆盘/OOM" >&2
               exit 1
             fi
-            git config --global --add safe.directory /workspace || true
-            git config --global user.name "Kernel Builder"
-            git config --global user.email "builder@localhost"
-            git config --global color.ui false
-
             echo "== 1. 安装构建主机工具 =="
             apt-get update
             if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
@@ -890,6 +886,12 @@
               bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
               openssh-client sudo
             repo --version
+            # ubuntu:24.04 基础镜像不含 git；git config 必须在 apt-get install git 之后执行，
+            # 否则 set -eu 下会以 exit 127 立即中止（CNB #50637192965 根因）。
+            git config --global --add safe.directory /workspace || true
+            git config --global user.name "Kernel Builder"
+            git config --global user.email "builder@localhost"
+            git config --global color.ui false
 
             echo "== 2. 构建前静态预检（bash -n / py_compile）=="
             found=0
@@ -1403,11 +1405,6 @@
               echo "ERROR: /tmp 可用空间不足 35 GiB（当前 ${TMP_AVAIL_KB} KiB），中止构建防止爆盘/OOM" >&2
               exit 1
             fi
-            git config --global --add safe.directory /workspace || true
-            git config --global user.name "Kernel Builder"
-            git config --global user.email "builder@localhost"
-            git config --global color.ui false
-
             echo "== 1. 安装构建主机工具 =="
             apt-get update
             if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
@@ -1426,6 +1423,12 @@
               bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
               openssh-client sudo
             repo --version
+            # ubuntu:24.04 基础镜像不含 git；git config 必须在 apt-get install git 之后执行，
+            # 否则 set -eu 下会以 exit 127 立即中止（CNB #50637192965 根因）。
+            git config --global --add safe.directory /workspace || true
+            git config --global user.name "Kernel Builder"
+            git config --global user.email "builder@localhost"
+            git config --global color.ui false
 
             echo "== 2. 构建前静态预检（bash -n / py_compile）=="
             found=0
@@ -1639,57 +1642,3 @@
               exit 1
             fi
             echo "workspace 干净：git status --porcelain 为空"
-  # 临时环境探测事件：仅打印 CNB 容器真实资源 / 挂载 / /tmp 空间，用于 Phase A 诊断；
-  # 诊断完成后移除，最终配置仍保持 12 个业务 stage。
-  api_trigger_probe_env:
-    - name: pixel10-probe-env
-      runner:
-        cpus: 64
-        tags: cnb:arch:amd64
-      services:
-        - vscode
-      docker:
-        image: ubuntu:24.04
-      stages:
-        - name: stage-probe-env
-          script: |
-            set -eu
-            echo "== CNB env probe =="
-            date -u
-            uname -a
-            id
-            nproc
-            echo "--- cgroup ---"
-            cat /sys/fs/cgroup/cpu.max 2>/dev/null || true
-            cat /sys/fs/cgroup/memory.max 2>/dev/null || true
-            cat /sys/fs/cgroup/memory.current 2>/dev/null || true
-            echo "--- free -h ---"
-            free -h || true
-            echo "--- df -h ---"
-            df -h || true
-            echo "--- df -hT /tmp /workspace / ---"
-            df -hT /tmp /workspace / || true
-            echo "--- df -Pk /tmp /workspace / ---"
-            df -Pk /tmp /workspace / || true
-            echo "--- mount ---"
-            mount | grep -E ' / | /tmp | /workspace ' || true
-            grep -E ' / | /tmp | /workspace ' /proc/mounts || true
-            echo "--- findmnt ---"
-            findmnt -T /tmp 2>/dev/null || true
-            findmnt -T /workspace 2>/dev/null || true
-            findmnt -T / 2>/dev/null || true
-            echo "--- lsblk ---"
-            lsblk 2>/dev/null || true
-            echo "--- ulimit ---"
-            ulimit -a || true
-            echo "--- writable ---"
-            ls -ld /tmp /workspace
-            touch /tmp/probe_write_test && rm /tmp/probe_write_test && echo "/tmp writable: yes"
-            touch /workspace/.probe_write_test && rm /workspace/.probe_write_test && echo "/workspace writable: yes"
-            echo "--- TMP_AVAIL_KB ---"
-            df -Pk /tmp | awk 'NR==2 {print "TMP_AVAIL_KB="$4}'
-            df -Pk / | awk 'NR==2 {print "ROOT_AVAIL_KB="$4}'
-            echo "--- existing /tmp/build ---"
-            ls -ld /tmp/build 2>/dev/null || echo "/tmp/build absent"
-            du -sh /tmp/build 2>/dev/null || true
-            echo "== probe done =="

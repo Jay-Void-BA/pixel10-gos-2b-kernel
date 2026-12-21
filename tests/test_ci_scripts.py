@@ -1089,7 +1089,7 @@ class TestRepoShellAntiBrickGuards(unittest.TestCase):
         # Must export GITHUB_REPOSITORY for resolve_upstream.py dedup and shutdown Bazel + cleanup /tmp/build
         self.assertEqual(cnb_text.count('GITHUB_REPOSITORY: "Jay-Void-BA/pixel10-gos-2b-kernel"'), 3)
         self.assertGreaterEqual(cnb_text.count('tools/bazel" shutdown || true'), 3)
-        self.assertEqual(cnb_text.count("cpus: 64"), 3)
+        self.assertEqual(cnb_text.count("cpus: 64"), 2)
         self.assertEqual(cnb_text.count("        BAZEL_JOBS:"), 3)
         self.assertEqual(cnb_text.count("        CARGO_BUILD_JOBS:"), 3)
         self.assertEqual(cnb_text.count("'--local_ram_resources=HOST_RAM*.65'"), 3)
@@ -1101,6 +1101,53 @@ class TestRepoShellAntiBrickGuards(unittest.TestCase):
         self.assertEqual(cnb_text.count('case "$TMP_AVAIL_KB" in'), 3)
         self.assertNotIn("1600h 开发池：x86_64 16 核", cnb_text)
         self.assertGreaterEqual(cnb_text.count("rm -rf /tmp/build"), 6)
+
+    def test_cnb_x86_stage_installs_git_before_git_config(self):
+        import re
+
+        cnb_lines = (REPO_ROOT / ".cnb.yml").read_text(encoding="utf-8").splitlines()
+        scripts = []
+        for index, line in enumerate(cnb_lines):
+            if line.strip() != "- name: stage-build-and-verify":
+                continue
+            j = index + 1
+            while j < len(cnb_lines) and not re.match(r"^\s+script: \|\s*$", cnb_lines[j]):
+                j += 1
+            if j >= len(cnb_lines):
+                continue
+            indent = len(cnb_lines[j]) - len(cnb_lines[j].lstrip()) + 2
+            body = []
+            k = j + 1
+            while k < len(cnb_lines):
+                cur = cnb_lines[k]
+                if cur.strip() and (len(cur) - len(cur.lstrip())) < indent:
+                    break
+                body.append(cur[indent:] if cur.strip() else "")
+                k += 1
+            script = "\n".join(body)
+            if "build_muzel.sh" in script:
+                scripts.append(script)
+        self.assertEqual(len(scripts), 3, "expected 3 x86 kernel stage scripts")
+        for script in scripts:
+            install_pos = script.find("apt-get install")
+            self.assertNotEqual(install_pos, -1)
+            pre_install = script[:install_pos]
+            # Base ubuntu:24.04 has no git; any git invocation before apt-get
+            # install aborts the stage under `set -eu` with exit 127.
+            for lineno, line in enumerate(pre_install.splitlines(), 1):
+                self.assertNotRegex(
+                    line.strip(),
+                    r"^git\s+",
+                    f"git invoked before apt-get install at pre-install line {lineno}: {line}",
+                )
+            for marker in (
+                "git config --global user.name",
+                "git config --global user.email",
+                "git config --global color.ui",
+            ):
+                pos = script.find(marker)
+                self.assertNotEqual(pos, -1, f"missing {marker}")
+                self.assertGreater(pos, install_pos, f"{marker} must run after apt-get install git")
 
     def test_workflows_and_cnb_dispatch_hardening_guards(self):
         build_wf = (REPO_ROOT / ".github" / "workflows" / "build-muzel-ksu.yml").read_text(encoding="utf-8")
