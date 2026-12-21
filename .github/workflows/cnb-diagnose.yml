@@ -1,0 +1,246 @@
+name: CNB Diagnose (manual)
+
+# 手动诊断专用：查询 CNB 配额、清理 running 工作区、拉取指定构建 sn 的
+# stage 日志，并可触发 api_trigger_probe_env 最小环境探测。
+# 不发布 Release、不读取任何私钥；CNB_TOKEN 仅从 secrets 注入环境变量。
+on:
+  workflow_dispatch:
+    inputs:
+      sn:
+        description: '要诊断的 CNB 构建号（留空则不拉取构建日志）'
+        required: false
+        default: ''
+        type: string
+      cleanup_workspaces:
+        description: '停止并删除所有 running 状态的 CNB 工作区'
+        required: false
+        default: true
+        type: boolean
+      probe_env:
+        description: '触发 api_trigger_probe_env 最小环境探测构建'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cnb-diagnose
+  cancel-in-progress: false
+
+jobs:
+  diagnose:
+    name: CNB diagnose and cleanup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Query quota, cleanup workspaces, fetch logs, and optional env probe
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_API_BASE: https://api.cnb.cool
+          CNB_ORG: sladjkhfjklashfas
+          CNB_REPO: sladjkhfjklashfas/pixel10-gos-2b-kernel
+          CNB_SN: ${{ inputs.sn }}
+          CNB_CLEANUP_WORKSPACES: ${{ inputs.cleanup_workspaces }}
+          CNB_PROBE_ENV: ${{ inputs.probe_env }}
+          CNB_PROBE_EVENT: api_trigger_probe_env
+          CNB_TARGET_BRANCH: ${{ github.ref_name }}
+          CNB_TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          BASE = os.environ["CNB_API_BASE"].rstrip("/")
+          ORG = os.environ["CNB_ORG"]
+          REPO = os.environ["CNB_REPO"]
+          TOKEN = os.environ.get("CNB_TOKEN", "").strip()
+          SN = os.environ.get("CNB_SN", "").strip()
+          CLEANUP = os.environ.get("CNB_CLEANUP_WORKSPACES", "true").strip().lower() == "true"
+          PROBE = os.environ.get("CNB_PROBE_ENV", "false").strip().lower() == "true"
+          PROBE_EVENT = os.environ.get("CNB_PROBE_EVENT", "api_trigger_probe_env").strip()
+          BRANCH = os.environ.get("CNB_TARGET_BRANCH", "").strip()
+          SHA = os.environ.get("CNB_TARGET_SHA", "").strip()
+
+          if not TOKEN:
+              print("ERROR: secrets.CNB_TOKEN is empty", file=sys.stderr)
+              raise SystemExit(1)
+
+
+          def request(method, path, body=None):
+              url = BASE + path
+              data = None
+              headers = {
+                  "Authorization": "Bearer " + TOKEN,
+                  "Accept": "application/vnd.cnb.api+json",
+              }
+              if body is not None:
+                  data = json.dumps(body).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      raw = resp.read().decode("utf-8", "replace")
+              except urllib.error.HTTPError as exc:
+                  detail = exc.read().decode("utf-8", "replace")[:1000]
+                  raise RuntimeError(f"HTTP {exc.code} {method} {path}: {detail}") from exc
+              try:
+                  return json.loads(raw)
+              except ValueError:
+                  return raw
+
+
+          def unwrap(payload):
+              if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+                  return payload["data"]
+              return payload
+
+
+          def value(mapping, key):
+              raw = mapping.get(key)
+              return 0 if raw is None else int(raw)
+
+
+          def dump_status(sn, fetch_logs=True):
+              status = request("GET", f"/{REPO}/-/build/status/{sn}")
+              print(f"=== build/status {sn} ===")
+              print(json.dumps(status, ensure_ascii=False, indent=2))
+              data = unwrap(status)
+              if not isinstance(data, dict):
+                  return
+              pipelines = data.get("pipelinesStatus") or {}
+              if isinstance(pipelines, list):
+                  pipelines = {str(i): p for i, p in enumerate(pipelines)}
+              if not isinstance(pipelines, dict):
+                  return
+              if not fetch_logs:
+                  return
+              for pipeline_id, pipeline in pipelines.items():
+                  if not isinstance(pipeline, dict):
+                      continue
+                  stages = pipeline.get("stages") or []
+                  if not isinstance(stages, list):
+                      continue
+                  for stage in stages:
+                      if not isinstance(stage, dict):
+                          continue
+                      name = str(stage.get("name") or "").strip()
+                      stage_id = str(stage.get("id") or "").strip()
+                      state = str(stage.get("status") or "").strip().lower()
+                      if not stage_id:
+                          continue
+                      want = name.startswith("stage-") or state in ("error", "cancel", "canceled")
+                      if not want or state in ("pending", "skipped"):
+                          continue
+                      print(f"=== stage log {sn} {pipeline_id} {stage_id} {name} ({state}) ===")
+                      try:
+                          log = request(
+                              "GET",
+                              f"/{REPO}/-/build/logs/stage/{sn}/{pipeline_id}/{stage_id}",
+                          )
+                      except Exception as exc:
+                          print(f"ERROR fetching stage log: {exc}", file=sys.stderr)
+                          continue
+                      log = unwrap(log)
+                      if isinstance(log, dict):
+                          if log.get("error"):
+                              print(f"error={log.get('error')}")
+                          content = log.get("content")
+                          if isinstance(content, list):
+                              for line in content:
+                                  print(f"[stage] {line}")
+                          else:
+                              print(json.dumps(log, ensure_ascii=False, indent=2))
+                      else:
+                          print(log)
+
+
+          def cleanup_workspace(sn):
+              body = {"sn": sn}
+              for action in ("stop", "delete"):
+                  try:
+                      result = request("POST", f"/workspace/{action}", body)
+                      print(f"workspace/{action} {sn}: {json.dumps(result, ensure_ascii=False)}")
+                  except Exception as exc:
+                      print(f"WARN workspace/{action} {sn} failed: {exc}", file=sys.stderr)
+
+
+          def list_running():
+              payload = request("GET", "/workspace/list?status=running&page=1&page_size=100")
+              data = unwrap(payload)
+              items = data.get("list") if isinstance(data, dict) else None
+              return items if isinstance(items, list) else []
+
+
+          print("=== CNB quota ===")
+          quota = unwrap(request("GET", f"/{ORG}/-/charge/quota"))
+          volume = unwrap(request("GET", f"/{ORG}/-/charge/volume"))
+          if isinstance(quota, dict) and isinstance(volume, dict):
+              for field in ("dev_in_sec", "ci_in_sec"):
+                  q = quota.get(field) or {}
+                  total = value(q, "total")
+                  used = value(volume, field)
+                  freeze = value(volume, "freeze_" + field)
+                  print(f"{field}: total={total} used={used} freeze={freeze} remaining={total - used - freeze}")
+          else:
+              print("quota/volume response unexpected:", quota, volume)
+
+          if CLEANUP:
+              print("=== CNB running workspaces (before cleanup) ===")
+              running = list_running()
+              print(json.dumps(running, ensure_ascii=False, indent=2))
+              for item in running:
+                  if not isinstance(item, dict):
+                      continue
+                  sn = str(item.get("sn") or item.get("pipeline_id") or "").strip()
+                  if sn:
+                      cleanup_workspace(sn)
+              print("=== CNB running workspaces (after cleanup) ===")
+              print(json.dumps(list_running(), ensure_ascii=False, indent=2))
+
+          if SN:
+              dump_status(SN)
+
+          if PROBE:
+              body = {
+                  "event": PROBE_EVENT,
+                  "sync": "false",
+                  "title": "CNB env probe: " + PROBE_EVENT,
+              }
+              if BRANCH:
+                  body["branch"] = BRANCH
+              if SHA:
+                  body["sha"] = SHA
+              print("=== starting probe build ===")
+              started = unwrap(request("POST", f"/{REPO}/-/build/start", body))
+              print(json.dumps(started, ensure_ascii=False, indent=2))
+              if not isinstance(started, dict) or not started.get("sn"):
+                  print("ERROR: probe build did not return sn", file=sys.stderr)
+                  raise SystemExit(1)
+              probe_sn = str(started["sn"])
+              try:
+                  deadline = time.time() + 300
+                  while time.time() < deadline:
+                      status = unwrap(request("GET", f"/{REPO}/-/build/status/{probe_sn}"))
+                      state = str(status.get("status") or "").strip().lower() if isinstance(status, dict) else ""
+                      print(f"probe status {probe_sn}: {state}")
+                      if state in ("success", "error", "cancel", "canceled"):
+                          break
+                      time.sleep(10)
+                  dump_status(probe_sn)
+              finally:
+                  cleanup_workspace(probe_sn)
+          PY
