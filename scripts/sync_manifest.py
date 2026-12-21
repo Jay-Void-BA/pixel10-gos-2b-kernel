@@ -57,6 +57,13 @@ class PermanentSyncError(RuntimeError):
 # Long repo sync / prebuilt fetches can legitimately stay quiet for >10 min,
 # so run_bounded emits a periodic heartbeat line while waiting.
 DEFAULT_HEARTBEAT_INTERVAL_SEC = 60.0
+# Full partial-clone repo sync of GrapheneOS kernel_pixel prebuilts (clang,
+# rust toolchain, build-tools, NDK) can exceed 900s on slow CI links. When
+# attempt 1 was killed at 900s, repo had already created `.git` + HEAD, so
+# attempt 2 skipped checkout and finished with an incomplete worktree
+# (CNB #50787540211 / sn=cnb-nih-1kac4nq9t: prebuilts/clang/host/linux-x86/kleaf
+# missing -> Bazel "is not a package" at minute 33).
+REPO_SYNC_TIMEOUT_SEC = 2700
 
 
 def run_bounded(
@@ -352,6 +359,57 @@ def apply_link_and_copy_files(workspace: Path, proj_path: str, linkfiles: list[d
         print(f"  [COPYFILE] {cf['src']} -> {cf['dest']}")
 
 
+def repair_incomplete_worktrees(workspace: Path, expected_revisions: dict[str, str]) -> list[str]:
+    """Force a clean checkout for any repo project whose worktree is incomplete.
+
+    After a repo sync is killed mid-checkout (e.g. run_bounded timeout SIGKILL
+    of the whole process group), repo may leave `.git` and HEAD at the pinned
+    revision while files are still missing. A subsequent `repo sync` sees the
+    matching HEAD and skips read-tree, so it reports success even though the
+    worktree is incomplete. For every expected project with a git worktree,
+    compare tracked paths (`git ls-files`) with files present on disk and, when
+    any are missing, run `git reset --hard HEAD` + restore linkfiles/copyfiles.
+    """
+    ws_resolved = workspace.resolve()
+    repaired: list[str] = []
+    for rel_path, rev in expected_revisions.items():
+        proj = ensure_within_workspace(ws_resolved, rel_path)
+        if not (proj / ".git").exists():
+            continue
+        ls_res = run_bounded(["git", "-C", str(proj), "ls-files", "-z"], timeout=120, capture_output=True)
+        if ls_res.returncode != 0:
+            continue
+        tracked = [p for p in ls_res.stdout.split("\0") if p]
+        missing = [p for p in tracked if not (proj / p).exists() and not (proj / p).is_symlink()]
+        if not missing:
+            continue
+        print(
+            f"  WARN: {rel_path} worktree incomplete after repo sync "
+            f"(missing {len(missing)} tracked path(s), e.g. {missing[0]}); forcing clean checkout",
+            file=sys.stderr,
+        )
+        head_res = run_bounded(["git", "-C", str(proj), "rev-parse", "HEAD"], timeout=60, capture_output=True)
+        if head_res.returncode != 0:
+            raise RuntimeError(f"git rev-parse HEAD failed for incomplete worktree {rel_path}")
+        actual = head_res.stdout.strip().lower()
+        if actual != rev:
+            raise RuntimeError(
+                f"Incomplete worktree {rel_path} HEAD mismatch: expected={rev}, actual={actual}"
+            )
+        reset_res = run_bounded(["git", "-C", str(proj), "reset", "--hard", "HEAD"], timeout=1200)
+        if reset_res.returncode != 0:
+            raise RuntimeError(f"git reset --hard failed for incomplete worktree {rel_path}")
+        still_missing = [
+            p for p in tracked if not (proj / p).exists() and not (proj / p).is_symlink()
+        ]
+        if still_missing:
+            raise RuntimeError(
+                f"Worktree repair for {rel_path} left {len(still_missing)} missing path(s): {still_missing[0]}"
+            )
+        repaired.append(rel_path)
+    return repaired
+
+
 def fetch_direct_sha_project(workspace: Path, spec: dict) -> None:
     ws_resolved = workspace.resolve()
     dest_dir = ensure_within_workspace(ws_resolved, spec["path"])
@@ -462,14 +520,14 @@ def main() -> int:
             try:
                 res = run_bounded(
                     ["repo", "sync", "-j4", "--current-branch", "--no-tags", "--force-sync", "--no-clone-bundle"],
-                    timeout=900,
+                    timeout=REPO_SYNC_TIMEOUT_SEC,
                     cwd=str(workspace),
                 )
                 if res.returncode == 0:
                     break
                 err_msg = f"rc={res.returncode}"
             except subprocess.TimeoutExpired:
-                err_msg = "timed out after 900s"
+                err_msg = f"timed out after {REPO_SYNC_TIMEOUT_SEC}s"
             if attempt == 3:
                 raise SystemExit(f"ERROR: repo sync failed after 3 attempts ({err_msg})")
             repo_meta = workspace / ".repo"
@@ -486,6 +544,10 @@ def main() -> int:
 
     for spec in direct_projects:
         fetch_direct_sha_project(workspace, spec)
+
+    repaired = repair_incomplete_worktrees(workspace, expected_revisions)
+    if repaired:
+        print(f"Repaired incomplete worktree(s): {', '.join(repaired)}")
 
     for req_dir in ("common", "build/kernel"):
         p = workspace / req_dir

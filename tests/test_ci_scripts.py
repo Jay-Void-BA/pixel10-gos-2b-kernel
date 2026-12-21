@@ -565,6 +565,68 @@ class TestSyncManifest(unittest.TestCase):
         self.assertEqual(revs["build/kernel"], "5720ea70c1823c44acb7703edc68be3946312880")
         self.assertEqual(revs["common"], "58c6344cf6c2103321b60b3bc50c5e5a6db7e6e5")
 
+    def test_repair_incomplete_worktrees_restores_files_left_missing_by_killed_sync(self):
+        # Root cause of CNB #50787540211 (sn=cnb-nih-1kac4nq9t): attempt 1 of
+        # `repo sync` hit the 900s timeout and was SIGKILLed mid-checkout. Repo
+        # had already created `.git` and set HEAD to the pinned revision, so
+        # attempt 2 skipped read-tree/checkout and reported success while the
+        # worktree was incomplete (e.g. prebuilts/clang/host/linux-x86/kleaf
+        # missing -> Bazel "is not a package" at minute 33).
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            proj = ws / "prebuilts" / "clang" / "host" / "linux-x86"
+            (proj / "kleaf").mkdir(parents=True)
+            (proj / "kleaf" / "BUILD.bazel").write_text("exports_files([])\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q", str(proj)], check=True)
+            subprocess.run(["git", "-C", str(proj), "config", "user.email", "builder@localhost"], check=True)
+            subprocess.run(["git", "-C", str(proj), "config", "user.name", "Builder"], check=True)
+            subprocess.run(["git", "-C", str(proj), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(proj), "commit", "-qm", "init"], check=True)
+            rev = subprocess.check_output(
+                ["git", "-C", str(proj), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            (proj / "kleaf" / "BUILD.bazel").unlink()
+            repaired = sync_manifest.repair_incomplete_worktrees(
+                ws, {"prebuilts/clang/host/linux-x86": rev}
+            )
+            self.assertEqual(repaired, ["prebuilts/clang/host/linux-x86"])
+            self.assertTrue((proj / "kleaf" / "BUILD.bazel").is_file())
+
+    def test_repo_sync_timeout_is_long_enough_for_partial_clone_prebuilts(self):
+        self.assertGreaterEqual(sync_manifest.REPO_SYNC_TIMEOUT_SEC, 1800)
+
+    def test_repair_incomplete_worktrees_restores_files_left_missing_by_killed_sync(self):
+        # Root cause of CNB #50787540211 (sn=cnb-nih-1kac4nq9t): attempt 1 of
+        # `repo sync` hit the 900s timeout and was SIGKILLed mid-checkout. Repo
+        # had already created `.git` and set HEAD to the pinned revision, so
+        # attempt 2 skipped read-tree/checkout and reported success while the
+        # worktree was incomplete (e.g. prebuilts/clang/host/linux-x86/kleaf
+        # missing -> Bazel "is not a package" at minute 33).
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            proj = ws / "prebuilts" / "clang" / "host" / "linux-x86"
+            (proj / "kleaf").mkdir(parents=True)
+            (proj / "kleaf" / "BUILD.bazel").write_text("exports_files([])\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q", str(proj)], check=True)
+            subprocess.run(["git", "-C", str(proj), "config", "user.email", "builder@localhost"], check=True)
+            subprocess.run(["git", "-C", str(proj), "config", "user.name", "Builder"], check=True)
+            subprocess.run(["git", "-C", str(proj), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(proj), "commit", "-qm", "init"], check=True)
+            rev = subprocess.check_output(
+                ["git", "-C", str(proj), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            (proj / "kleaf" / "BUILD.bazel").unlink()
+            repaired = sync_manifest.repair_incomplete_worktrees(
+                ws, {"prebuilts/clang/host/linux-x86": rev}
+            )
+            self.assertEqual(repaired, ["prebuilts/clang/host/linux-x86"])
+            self.assertTrue((proj / "kleaf" / "BUILD.bazel").is_file())
+
+    def test_repo_sync_timeout_is_long_enough_for_partial_clone_prebuilts(self):
+        self.assertGreaterEqual(sync_manifest.REPO_SYNC_TIMEOUT_SEC, 1800)
+
     def test_run_bounded_does_not_inject_aggressive_git_low_speed_abort(self):
         # Regression: 60f4a1b added GIT_HTTP_LOW_SPEED_LIMIT=1000 / TIME=30,
         # which aborted partial-clone prebuilt fetches with curl 28 on slow links.
