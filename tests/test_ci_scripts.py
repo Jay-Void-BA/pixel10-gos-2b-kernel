@@ -1149,6 +1149,45 @@ class TestRepoShellAntiBrickGuards(unittest.TestCase):
                 self.assertNotEqual(pos, -1, f"missing {marker}")
                 self.assertGreater(pos, install_pos, f"{marker} must run after apt-get install git")
 
+    def test_cnb_x86_stage_installs_host_c_toolchain(self):
+        import re
+
+        cnb_lines = (REPO_ROOT / ".cnb.yml").read_text(encoding="utf-8").splitlines()
+        scripts = []
+        for index, line in enumerate(cnb_lines):
+            if line.strip() != "- name: stage-build-and-verify":
+                continue
+            j = index + 1
+            while j < len(cnb_lines) and not re.match(r"^\s+script: \|\s*$", cnb_lines[j]):
+                j += 1
+            if j >= len(cnb_lines):
+                continue
+            indent = len(cnb_lines[j]) - len(cnb_lines[j].lstrip()) + 2
+            body = []
+            k = j + 1
+            while k < len(cnb_lines):
+                cur = cnb_lines[k]
+                if cur.strip() and (len(cur) - len(cur.lstrip())) < indent:
+                    break
+                body.append(cur[indent:] if cur.strip() else "")
+                k += 1
+            script = "\n".join(body)
+            if "build_muzel.sh" in script:
+                scripts.append(script)
+        self.assertEqual(len(scripts), 3, "expected 3 x86 kernel stage scripts")
+        for script in scripts:
+            install_pos = script.find("apt-get install")
+            self.assertNotEqual(install_pos, -1)
+            install_block = script[install_pos:script.find("\n\n", install_pos)]
+            # ubuntu:24.04 base image has no host C compiler/linker; rustup minimal
+            # toolchain also ships no `cc`, so KernelSU build scripts and Kleaf fail
+            # with "linker `cc` not found" (CNB #cnb-7kr-1kac1oq1n root cause).
+            self.assertRegex(
+                install_block,
+                r"\bbuild-essential\b",
+                "x86 kernel stage must install build-essential (host cc/gcc/make/libc6-dev)",
+            )
+
     def test_workflows_and_cnb_dispatch_hardening_guards(self):
         build_wf = (REPO_ROOT / ".github" / "workflows" / "build-muzel-ksu.yml").read_text(encoding="utf-8")
         self.assertIn('tools/bazel" shutdown || true', build_wf)

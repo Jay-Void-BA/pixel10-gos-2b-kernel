@@ -569,7 +569,7 @@
             apt-get install -y --no-install-recommends \
               repo rsync lz4 zstd cpio kmod openssl binutils android-sdk-libsparse-utils \
               bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
-              openssh-client sudo
+              openssh-client sudo build-essential pkg-config
             repo --version
             # ubuntu:24.04 基础镜像不含 git；git config 必须在 apt-get install git 之后执行，
             # 否则 set -eu 下会以 exit 127 立即中止（CNB #50637192965 根因）。
@@ -884,7 +884,7 @@
             apt-get install -y --no-install-recommends \
               repo rsync lz4 zstd cpio kmod openssl binutils android-sdk-libsparse-utils \
               bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
-              openssh-client sudo
+              openssh-client sudo build-essential pkg-config
             repo --version
             # ubuntu:24.04 基础镜像不含 git；git config 必须在 apt-get install git 之后执行，
             # 否则 set -eu 下会以 exit 127 立即中止（CNB #50637192965 根因）。
@@ -1421,7 +1421,7 @@
             apt-get install -y --no-install-recommends \
               repo rsync lz4 zstd cpio kmod openssl binutils android-sdk-libsparse-utils \
               bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
-              openssh-client sudo
+              openssh-client sudo build-essential pkg-config
             repo --version
             # ubuntu:24.04 基础镜像不含 git；git config 必须在 apt-get install git 之后执行，
             # 否则 set -eu 下会以 exit 127 立即中止（CNB #50637192965 根因）。
