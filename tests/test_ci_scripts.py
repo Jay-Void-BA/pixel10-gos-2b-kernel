@@ -462,6 +462,28 @@ class TestSyncManifest(unittest.TestCase):
         self.assertEqual(revs["build/kernel"], "5720ea70c1823c44acb7703edc68be3946312880")
         self.assertEqual(revs["common"], "58c6344cf6c2103321b60b3bc50c5e5a6db7e6e5")
 
+    def test_run_bounded_does_not_inject_aggressive_git_low_speed_abort(self):
+        # Regression: 60f4a1b added GIT_HTTP_LOW_SPEED_LIMIT=1000 / TIME=30,
+        # which aborted partial-clone prebuilt fetches with curl 28 on slow links.
+        with mock.patch.dict(os.environ, {}, clear=True):
+            res = sync_manifest.run_bounded(
+                [
+                    "/bin/sh",
+                    "-c",
+                    'printf "%s|%s|%s|%s" "${GIT_HTTP_LOW_SPEED_LIMIT-unset}" '
+                    '"${GIT_HTTP_LOW_SPEED_TIME-unset}" "$GIT_TERMINAL_PROMPT" "$GIT_ASKPASS"',
+                ],
+                timeout=10,
+                capture_output=True,
+            )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        limit, slow_time, terminal_prompt, askpass = res.stdout.split("|")
+        self.assertIn(limit, ("unset", "0"))
+        self.assertIn(slow_time, ("unset", "0"))
+        # Non-interactive credential safeguards must remain in place.
+        self.assertEqual(terminal_prompt, "0")
+        self.assertEqual(askpass, "/bin/false")
+
     def test_run_bounded_kills_grandchild_holding_stdout_without_hanging(self):
         import time as _time
 
@@ -1067,7 +1089,7 @@ class TestRepoShellAntiBrickGuards(unittest.TestCase):
         # Must export GITHUB_REPOSITORY for resolve_upstream.py dedup and shutdown Bazel + cleanup /tmp/build
         self.assertEqual(cnb_text.count('GITHUB_REPOSITORY: "Jay-Void-BA/pixel10-gos-2b-kernel"'), 3)
         self.assertGreaterEqual(cnb_text.count('tools/bazel" shutdown || true'), 3)
-        self.assertEqual(cnb_text.count("cpus: 64"), 2)
+        self.assertEqual(cnb_text.count("cpus: 64"), 3)
         self.assertEqual(cnb_text.count("        BAZEL_JOBS:"), 3)
         self.assertEqual(cnb_text.count("        CARGO_BUILD_JOBS:"), 3)
         self.assertEqual(cnb_text.count("'--local_ram_resources=HOST_RAM*.65'"), 3)
@@ -1275,6 +1297,7 @@ class TestOfflinePatchOtaGuards(unittest.TestCase):
         sop_txt = (REPO_ROOT / "docs" / "PHASE2_OFFLINE_SOP.md").read_text(encoding="utf-8")
         self.assertIn("slot-unbootable", sop_txt)
         self.assertIn("NeoZygisk", sop_txt)
+
 
 
 if __name__ == "__main__":

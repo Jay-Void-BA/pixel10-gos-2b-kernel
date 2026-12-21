@@ -41,9 +41,11 @@ GIT_NONINTERACTIVE_ENV = {
     "GIT_TERMINAL_PROMPT": "0",
     "GIT_ASKPASS": "/bin/false",
     "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
-    "GIT_HTTP_LOW_SPEED_LIMIT": "1000",
-    "GIT_HTTP_LOW_SPEED_TIME": "30",
 }
+# Keep partial-clone prebuilt fetches resilient on slow links: do NOT inject
+# aggressive GIT_HTTP_LOW_SPEED_LIMIT/TIME defaults. Timeouts are bounded by
+# run_bounded() and repo sync retries instead.
+GIT_LOW_SPEED_ENV_KEYS = ("GIT_HTTP_LOW_SPEED_LIMIT", "GIT_HTTP_LOW_SPEED_TIME")
 
 
 class PermanentSyncError(RuntimeError):
@@ -59,6 +61,8 @@ def run_bounded(
 ) -> subprocess.CompletedProcess[str]:
     """Run subprocess in its own process group so timeout kills orphan children (e.g. git-remote-https)."""
     env = os.environ.copy()
+    for key in GIT_LOW_SPEED_ENV_KEYS:
+        env.pop(key, None)
     env.update(GIT_NONINTERACTIVE_ENV)
     proc = subprocess.Popen(
         cmd,
