@@ -4,7 +4,7 @@
 # 不配置任何自动触发事件键，只暴露 API / 页面手动触发入口。
 #
 # 配额形态（方案一：CNB 极速验证 + GitHub Actions 唯一 SLSA 正式发版）：
-#   * api_trigger_build_devpool（ARM64 4 核）/ api_trigger_build_devpool_kernel_x86（AMD64 64 核/128G）
+#   * api_trigger_build_devpool（ARM64 4 核）/ api_trigger_build_devpool_kernel_x86（AMD64 16 核/32G）
 #       —— 含 services: [vscode]，消耗 1600h 开发池，跑完即停即删；
 #   * api_trigger_build_cipool（ARM64 4 核）/ api_trigger_build_cipool_kernel_x86（AMD64 16 核）
 #       —— 无 vscode，消耗 160h 构建池（内核保底 16 核防 160h 池被瞬间耗尽）；
@@ -18,8 +18,9 @@
 #   注意：stage 数量固定为 2 是跨文件契约（cnb-first-dispatch.yml 的 expected_stages=2，
 #   cnb-dispatch.sh 按 stage-* 统计并要求全量 success）；不引入 endStages，避免状态 API 不返回
 #   清理 stage 导致业务 stage 计数不足而被误判失败。
-#   其它 1.md 参考项的取舍：不使用 YAML anchors/merge key（保持文本可审计与漂移测试可靠）；
-#   不引入自定义 Dockerfile/镜像缓存（维持官方 ubuntu:24.04 统一基线与零外部凭据）；
+#   其它参考项的取舍：不使用 YAML anchors/merge key（保持文本可审计与漂移测试可靠）；
+#   x86 工具链改用 CNB 原生 docker:cache 预构建缓存镜像（docker/Dockerfile.cnb-x86，按内容哈希自动重建）；
+#     11 项 Phase 1 产物在全部验签通过后经 CNB OpenAPI 直出到 CNB Release（cnb-phase1-* 命名空间，非 GitHub SLSA 权威道）；
 #   不通过 imports 注入 GitHub 只读 Token（CNB 仅做无凭据 lint/编译验签，匿名限流由脚本重试兜底）。
 #
 # 目录隔离：KernelSU / kernel_pixel 源码、Android NDK、Rust/Cargo 缓存、Kleaf 输出与
@@ -485,11 +486,11 @@
   #   * scripts/build_ksuinit.sh 依赖 Google 官方 Android NDK r27-r29，而 NDK 官方仅发布
   #     linux-x86_64 压缩包（android-ndk-r27c-linux.zip），ARM64 容器无法原生执行。
   # 因此完整内核构建固定在 x86_64 runner 上显式执行，lint 仍优先 ARM64。
-  # 1600h 开发池：x86_64 64 核/128G + vscode，完整 Kleaf + KernelSU 极速验证构建
+  # 1600h 开发池：x86_64 16 核/32G + vscode，完整 Kleaf + KernelSU 极速验证构建
   api_trigger_build_devpool_kernel_x86:
     - name: pixel10-kernel-x86-devpool
       runner:
-        cpus: 64
+        cpus: 16
         tags: cnb:arch:amd64
       services:
         - vscode
@@ -498,8 +499,8 @@
       env:
         TMPDIR: /tmp/build/tmp
         PYTHONPYCACHEPREFIX: /tmp/build/pycache
-        RUSTUP_HOME: /tmp/build/rustup
-        CARGO_HOME: /tmp/build/cargo
+        RUSTUP_HOME: /opt/toolchain/rustup
+        CARGO_HOME: /opt/toolchain/cargo
         XDG_CACHE_HOME: /tmp/build/cache
         BAZELISK_HOME: /tmp/build/bazelisk
         RUNNER_TEMP: /tmp/build
@@ -508,14 +509,29 @@
         GITHUB_REPOSITORY: "Jay-Void-BA/pixel10-gos-2b-kernel"
         SCRIPTS_DIR: /workspace/scripts
         RUST_TOOLCHAIN: "1.100.1"
-        BAZEL_JOBS: "24"
-        CARGO_BUILD_JOBS: "8"
-        ZSTD_NBTHREADS: "8"
-        ANDROID_NDK_HOME: /tmp/build/ndk/27.2.12479018
-        ANDROID_NDK_ROOT: /tmp/build/ndk/27.2.12479018
+        BAZEL_JOBS: "12"
+        CARGO_BUILD_JOBS: "6"
+        ZSTD_NBTHREADS: "6"
+        ANDROID_NDK_HOME: /opt/toolchain/ndk/27.2.12479018
+        ANDROID_NDK_ROOT: /opt/toolchain/ndk/27.2.12479018
       stages:
+        # 预构建工具链缓存是 stage-build-and-verify 的硬前置：缓存构建失败即整条 pipeline 失败（fail-closed，
+        # 不静默回退到慢速装包）；脚本内“命中即跳过”分支仅覆盖“镜像在但个别工具缺失”的自愈场景。
+        - name: toolchain-cache
+          type: docker:cache
+          timeout: 25m
+          options:
+            dockerfile: docker/Dockerfile.cnb-x86
+            by:
+              - docker/Dockerfile.cnb-x86
+            versionBy:
+              - docker/Dockerfile.cnb-x86
+            sync: true
+          exports:
+            name: TOOLCHAIN_IMAGE
         - name: stage-build-and-verify
-          timeout: 80m
+          image: $TOOLCHAIN_IMAGE
+          timeout: 90m
           script: |
             set -eu
             export DEBIAN_FRONTEND=noninteractive
@@ -523,14 +539,14 @@
             mkdir -p /tmp/build/tmp /tmp/build/work /tmp/build/prebuilt /tmp/build/artifacts /tmp/build/rustup /tmp/build/cargo /tmp/build/cache /tmp/build/pycache
             export TMPDIR=/tmp/build/tmp
             export PYTHONPYCACHEPREFIX=/tmp/build/pycache
-            export RUSTUP_HOME=/tmp/build/rustup
-            export CARGO_HOME=/tmp/build/cargo
-            export PATH="/tmp/build/cargo/bin:$PATH"
+            export RUSTUP_HOME="${RUSTUP_HOME:-/opt/toolchain/rustup}"
+            export CARGO_HOME="${CARGO_HOME:-/opt/toolchain/cargo}"
+            export PATH="/opt/toolchain/cargo/bin:$PATH"
             export RUNNER_TEMP=/tmp/build
             export RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.100.1}"
-            export BAZEL_JOBS="${BAZEL_JOBS:-8}"
-            export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
-            export ZSTD_NBTHREADS="${ZSTD_NBTHREADS:-8}"
+            export BAZEL_JOBS="${BAZEL_JOBS:-12}"
+            export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
+            export ZSTD_NBTHREADS="${ZSTD_NBTHREADS:-6}"
             export GIT_HTTP_LOW_SPEED_LIMIT=10240
             export GIT_HTTP_LOW_SPEED_TIME=120
             cleanup_build_env() {
@@ -552,14 +568,14 @@
             trap 'exit 130' INT
             # CNB 会在 stage 超过 10 分钟无 stdout 时强制关闭（CNB #cnb-6u0-1kac2ndtf）。
             # 后台心跳（独立进程组）保证 repo sync / Kleaf 长静默阶段持续有输出。
-            HEARTBEAT_CMD='i=0; while [ "$i" -lt 80 ]; do sleep 60; i=$((i + 1)); printf "[heartbeat] %s stage-build-and-verify still running\n" "$(date -u +%FT%TZ)"; done'
+            HEARTBEAT_CMD='i=0; while [ "$i" -lt 95 ]; do sleep 60; i=$((i + 1)); printf "[heartbeat] %s stage-build-and-verify still running\n" "$(date -u +%FT%TZ)"; done'
             if command -v setsid >/dev/null 2>&1; then
               setsid sh -c "$HEARTBEAT_CMD" &
             else
               sh -c "$HEARTBEAT_CMD" &
             fi
             HEARTBEAT_PID=$!
-            echo "== 0. 64C/16C 构建资源与 /tmp 空间预检 =="
+            echo "== 0. 16C 构建资源与 /tmp 空间预检 =="
             nproc || true
             free -h || true
             df -hT / /tmp || true
@@ -575,23 +591,25 @@
               echo "ERROR: /tmp 可用空间不足 35 GiB（当前 ${TMP_AVAIL_KB} KiB），中止构建防止爆盘/OOM" >&2
               exit 1
             fi
-            echo "== 1. 安装构建主机工具 =="
-            apt-get update
-            if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
-              (
-                cd /tmp/build/tmp
-                rm -f tzdata_*.deb
-                apt-get download tzdata
-                dpkg --unpack tzdata_*.deb
-                rm -f tzdata_*.deb
-                printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
-                dpkg --configure tzdata
-              )
+            echo "== 1. 检查/安装构建主机工具（预构建工具链镜像命中即跳过，保留最小回退）=="
+            if ! command -v repo >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1 || ! command -v lz4 >/dev/null 2>&1 || ! command -v cc >/dev/null 2>&1; then
+              apt-get update
+              if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+                (
+                  cd /tmp/build/tmp
+                  rm -f tzdata_*.deb
+                  apt-get download tzdata
+                  dpkg --unpack tzdata_*.deb
+                  rm -f tzdata_*.deb
+                  printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                  dpkg --configure tzdata
+                )
+              fi
+              apt-get install -y --no-install-recommends \
+                repo rsync lz4 zstd cpio kmod openssl binutils android-sdk-libsparse-utils \
+                bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
+                openssh-client sudo build-essential pkg-config procps
             fi
-            apt-get install -y --no-install-recommends \
-              repo rsync lz4 zstd cpio kmod openssl binutils android-sdk-libsparse-utils \
-              bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
-              openssh-client sudo build-essential pkg-config procps
             repo --version
             # ubuntu:24.04 基础镜像不含 git；git config 必须在 apt-get install git 之后执行，
             # 否则 set -eu 下会以 exit 127 立即中止（CNB #50637192965 根因）。
@@ -613,21 +631,22 @@
             fi
             python3 -m py_compile scripts/*.py tests/*.py
 
-            echo "== 3. Rust 1.100.1（RUSTUP_HOME/CARGO_HOME 均位于 /tmp/build）=="
-            if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
-              curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --connect-timeout 20 --max-time 600 --retry 3 --retry-delay 2 --retry-all-errors -o /tmp/build/rustup-init https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init
-              echo "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13  /tmp/build/rustup-init" | sha256sum -c -
-              chmod +x /tmp/build/rustup-init
-              /tmp/build/rustup-init -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
-              rm -f /tmp/build/rustup-init
+            echo "== 3. Rust ${RUST_TOOLCHAIN}（预构建工具链镜像命中即跳过，保留最小回退）=="
+            if ! rustc --version 2>/dev/null | grep -q -- "${RUST_TOOLCHAIN}"; then
+              if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
+                curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --connect-timeout 20 --max-time 600 --retry 3 --retry-delay 2 --retry-all-errors -o /tmp/build/rustup-init https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init
+                echo "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13  /tmp/build/rustup-init" | sha256sum -c -
+                chmod +x /tmp/build/rustup-init
+                /tmp/build/rustup-init -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+                rm -f /tmp/build/rustup-init
+              fi
+              rustup target add --toolchain "$RUST_TOOLCHAIN" aarch64-linux-android || true
             fi
-            rustup toolchain list | grep -q "^${RUST_TOOLCHAIN}-" || rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-            rustup target add --toolchain "$RUST_TOOLCHAIN" aarch64-linux-android
             rustc --version
             cargo --version
 
             echo "== 4. Android NDK r27c（Google 官方仅发布 linux-x86_64 包）=="
-            NDK_DIR=/tmp/build/ndk/27.2.12479018
+            NDK_DIR="${ANDROID_NDK_HOME:-/opt/toolchain/ndk/27.2.12479018}"
             if [ ! -d "$NDK_DIR" ]; then
               rm -rf /tmp/build/ndk
               mkdir -p /tmp/build/ndk
@@ -795,6 +814,8 @@
               echo "ERROR: 打包产物中发现私钥扩展名文件" >&2
               exit 1
             fi
+            echo "== 13. 将 11 项 Phase 1 产物直出到 CNB Release（仅在 CNB 内、Token 存在时；缺凭据自动跳过）=="
+            python3 /workspace/scripts/cnb_publish_release.py /tmp/build/artifacts
             ls -lh
             echo "stage-build-and-verify 完成：产物已校验（退出前将自动清理 /tmp/build）"
         - name: stage-workspace-hygiene
@@ -827,8 +848,8 @@
       env:
         TMPDIR: /tmp/build/tmp
         PYTHONPYCACHEPREFIX: /tmp/build/pycache
-        RUSTUP_HOME: /tmp/build/rustup
-        CARGO_HOME: /tmp/build/cargo
+        RUSTUP_HOME: /opt/toolchain/rustup
+        CARGO_HOME: /opt/toolchain/cargo
         XDG_CACHE_HOME: /tmp/build/cache
         BAZELISK_HOME: /tmp/build/bazelisk
         RUNNER_TEMP: /tmp/build
@@ -837,14 +858,29 @@
         GITHUB_REPOSITORY: "Jay-Void-BA/pixel10-gos-2b-kernel"
         SCRIPTS_DIR: /workspace/scripts
         RUST_TOOLCHAIN: "1.100.1"
-        BAZEL_JOBS: "8"
-        CARGO_BUILD_JOBS: "8"
-        ZSTD_NBTHREADS: "8"
-        ANDROID_NDK_HOME: /tmp/build/ndk/27.2.12479018
-        ANDROID_NDK_ROOT: /tmp/build/ndk/27.2.12479018
+        BAZEL_JOBS: "12"
+        CARGO_BUILD_JOBS: "6"
+        ZSTD_NBTHREADS: "6"
+        ANDROID_NDK_HOME: /opt/toolchain/ndk/27.2.12479018
+        ANDROID_NDK_ROOT: /opt/toolchain/ndk/27.2.12479018
       stages:
+        # 预构建工具链缓存是 stage-build-and-verify 的硬前置：缓存构建失败即整条 pipeline 失败（fail-closed，
+        # 不静默回退到慢速装包）；脚本内“命中即跳过”分支仅覆盖“镜像在但个别工具缺失”的自愈场景。
+        - name: toolchain-cache
+          type: docker:cache
+          timeout: 25m
+          options:
+            dockerfile: docker/Dockerfile.cnb-x86
+            by:
+              - docker/Dockerfile.cnb-x86
+            versionBy:
+              - docker/Dockerfile.cnb-x86
+            sync: true
+          exports:
+            name: TOOLCHAIN_IMAGE
         - name: stage-build-and-verify
-          timeout: 80m
+          image: $TOOLCHAIN_IMAGE
+          timeout: 90m
           script: |
             set -eu
             export DEBIAN_FRONTEND=noninteractive
@@ -852,14 +888,14 @@
             mkdir -p /tmp/build/tmp /tmp/build/work /tmp/build/prebuilt /tmp/build/artifacts /tmp/build/rustup /tmp/build/cargo /tmp/build/cache /tmp/build/pycache
             export TMPDIR=/tmp/build/tmp
             export PYTHONPYCACHEPREFIX=/tmp/build/pycache
-            export RUSTUP_HOME=/tmp/build/rustup
-            export CARGO_HOME=/tmp/build/cargo
-            export PATH="/tmp/build/cargo/bin:$PATH"
+            export RUSTUP_HOME="${RUSTUP_HOME:-/opt/toolchain/rustup}"
+            export CARGO_HOME="${CARGO_HOME:-/opt/toolchain/cargo}"
+            export PATH="/opt/toolchain/cargo/bin:$PATH"
             export RUNNER_TEMP=/tmp/build
             export RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.100.1}"
-            export BAZEL_JOBS="${BAZEL_JOBS:-8}"
-            export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
-            export ZSTD_NBTHREADS="${ZSTD_NBTHREADS:-8}"
+            export BAZEL_JOBS="${BAZEL_JOBS:-12}"
+            export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
+            export ZSTD_NBTHREADS="${ZSTD_NBTHREADS:-6}"
             export GIT_HTTP_LOW_SPEED_LIMIT=10240
             export GIT_HTTP_LOW_SPEED_TIME=120
             cleanup_build_env() {
@@ -881,14 +917,14 @@
             trap 'exit 130' INT
             # CNB 会在 stage 超过 10 分钟无 stdout 时强制关闭（CNB #cnb-6u0-1kac2ndtf）。
             # 后台心跳（独立进程组）保证 repo sync / Kleaf 长静默阶段持续有输出。
-            HEARTBEAT_CMD='i=0; while [ "$i" -lt 80 ]; do sleep 60; i=$((i + 1)); printf "[heartbeat] %s stage-build-and-verify still running\n" "$(date -u +%FT%TZ)"; done'
+            HEARTBEAT_CMD='i=0; while [ "$i" -lt 95 ]; do sleep 60; i=$((i + 1)); printf "[heartbeat] %s stage-build-and-verify still running\n" "$(date -u +%FT%TZ)"; done'
             if command -v setsid >/dev/null 2>&1; then
               setsid sh -c "$HEARTBEAT_CMD" &
             else
               sh -c "$HEARTBEAT_CMD" &
             fi
             HEARTBEAT_PID=$!
-            echo "== 0. 64C/16C 构建资源与 /tmp 空间预检 =="
+            echo "== 0. 16C 构建资源与 /tmp 空间预检 =="
             nproc || true
             free -h || true
             df -hT / /tmp || true
@@ -904,23 +940,25 @@
               echo "ERROR: /tmp 可用空间不足 35 GiB（当前 ${TMP_AVAIL_KB} KiB），中止构建防止爆盘/OOM" >&2
               exit 1
             fi
-            echo "== 1. 安装构建主机工具 =="
-            apt-get update
-            if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
-              (
-                cd /tmp/build/tmp
-                rm -f tzdata_*.deb
-                apt-get download tzdata
-                dpkg --unpack tzdata_*.deb
-                rm -f tzdata_*.deb
-                printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
-                dpkg --configure tzdata
-              )
+            echo "== 1. 检查/安装构建主机工具（预构建工具链镜像命中即跳过，保留最小回退）=="
+            if ! command -v repo >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1 || ! command -v lz4 >/dev/null 2>&1 || ! command -v cc >/dev/null 2>&1; then
+              apt-get update
+              if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+                (
+                  cd /tmp/build/tmp
+                  rm -f tzdata_*.deb
+                  apt-get download tzdata
+                  dpkg --unpack tzdata_*.deb
+                  rm -f tzdata_*.deb
+                  printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                  dpkg --configure tzdata
+                )
+              fi
+              apt-get install -y --no-install-recommends \
+                repo rsync lz4 zstd cpio kmod openssl binutils android-sdk-libsparse-utils \
+                bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
+                openssh-client sudo build-essential pkg-config procps
             fi
-            apt-get install -y --no-install-recommends \
-              repo rsync lz4 zstd cpio kmod openssl binutils android-sdk-libsparse-utils \
-              bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
-              openssh-client sudo build-essential pkg-config procps
             repo --version
             # ubuntu:24.04 基础镜像不含 git；git config 必须在 apt-get install git 之后执行，
             # 否则 set -eu 下会以 exit 127 立即中止（CNB #50637192965 根因）。
@@ -942,21 +980,22 @@
             fi
             python3 -m py_compile scripts/*.py tests/*.py
 
-            echo "== 3. Rust 1.100.1（RUSTUP_HOME/CARGO_HOME 均位于 /tmp/build）=="
-            if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
-              curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --connect-timeout 20 --max-time 600 --retry 3 --retry-delay 2 --retry-all-errors -o /tmp/build/rustup-init https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init
-              echo "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13  /tmp/build/rustup-init" | sha256sum -c -
-              chmod +x /tmp/build/rustup-init
-              /tmp/build/rustup-init -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
-              rm -f /tmp/build/rustup-init
+            echo "== 3. Rust ${RUST_TOOLCHAIN}（预构建工具链镜像命中即跳过，保留最小回退）=="
+            if ! rustc --version 2>/dev/null | grep -q -- "${RUST_TOOLCHAIN}"; then
+              if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
+                curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --connect-timeout 20 --max-time 600 --retry 3 --retry-delay 2 --retry-all-errors -o /tmp/build/rustup-init https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init
+                echo "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13  /tmp/build/rustup-init" | sha256sum -c -
+                chmod +x /tmp/build/rustup-init
+                /tmp/build/rustup-init -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+                rm -f /tmp/build/rustup-init
+              fi
+              rustup target add --toolchain "$RUST_TOOLCHAIN" aarch64-linux-android || true
             fi
-            rustup toolchain list | grep -q "^${RUST_TOOLCHAIN}-" || rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-            rustup target add --toolchain "$RUST_TOOLCHAIN" aarch64-linux-android
             rustc --version
             cargo --version
 
             echo "== 4. Android NDK r27c（Google 官方仅发布 linux-x86_64 包）=="
-            NDK_DIR=/tmp/build/ndk/27.2.12479018
+            NDK_DIR="${ANDROID_NDK_HOME:-/opt/toolchain/ndk/27.2.12479018}"
             if [ ! -d "$NDK_DIR" ]; then
               rm -rf /tmp/build/ndk
               mkdir -p /tmp/build/ndk
@@ -1124,6 +1163,8 @@
               echo "ERROR: 打包产物中发现私钥扩展名文件" >&2
               exit 1
             fi
+            echo "== 13. 将 11 项 Phase 1 产物直出到 CNB Release（仅在 CNB 内、Token 存在时；缺凭据自动跳过）=="
+            python3 /workspace/scripts/cnb_publish_release.py /tmp/build/artifacts
             ls -lh
             echo "stage-build-and-verify 完成：产物已校验（退出前将自动清理 /tmp/build）"
         - name: stage-workspace-hygiene
@@ -1381,8 +1422,8 @@
       env:
         TMPDIR: /tmp/build/tmp
         PYTHONPYCACHEPREFIX: /tmp/build/pycache
-        RUSTUP_HOME: /tmp/build/rustup
-        CARGO_HOME: /tmp/build/cargo
+        RUSTUP_HOME: /opt/toolchain/rustup
+        CARGO_HOME: /opt/toolchain/cargo
         XDG_CACHE_HOME: /tmp/build/cache
         BAZELISK_HOME: /tmp/build/bazelisk
         RUNNER_TEMP: /tmp/build
@@ -1391,14 +1432,29 @@
         GITHUB_REPOSITORY: "Jay-Void-BA/pixel10-gos-2b-kernel"
         SCRIPTS_DIR: /workspace/scripts
         RUST_TOOLCHAIN: "1.100.1"
-        BAZEL_JOBS: "8"
-        CARGO_BUILD_JOBS: "8"
-        ZSTD_NBTHREADS: "8"
-        ANDROID_NDK_HOME: /tmp/build/ndk/27.2.12479018
-        ANDROID_NDK_ROOT: /tmp/build/ndk/27.2.12479018
+        BAZEL_JOBS: "12"
+        CARGO_BUILD_JOBS: "6"
+        ZSTD_NBTHREADS: "6"
+        ANDROID_NDK_HOME: /opt/toolchain/ndk/27.2.12479018
+        ANDROID_NDK_ROOT: /opt/toolchain/ndk/27.2.12479018
       stages:
+        # 预构建工具链缓存是 stage-build-and-verify 的硬前置：缓存构建失败即整条 pipeline 失败（fail-closed，
+        # 不静默回退到慢速装包）；脚本内“命中即跳过”分支仅覆盖“镜像在但个别工具缺失”的自愈场景。
+        - name: toolchain-cache
+          type: docker:cache
+          timeout: 25m
+          options:
+            dockerfile: docker/Dockerfile.cnb-x86
+            by:
+              - docker/Dockerfile.cnb-x86
+            versionBy:
+              - docker/Dockerfile.cnb-x86
+            sync: true
+          exports:
+            name: TOOLCHAIN_IMAGE
         - name: stage-build-and-verify
-          timeout: 80m
+          image: $TOOLCHAIN_IMAGE
+          timeout: 90m
           script: |
             set -eu
             export DEBIAN_FRONTEND=noninteractive
@@ -1406,14 +1462,14 @@
             mkdir -p /tmp/build/tmp /tmp/build/work /tmp/build/prebuilt /tmp/build/artifacts /tmp/build/rustup /tmp/build/cargo /tmp/build/cache /tmp/build/pycache
             export TMPDIR=/tmp/build/tmp
             export PYTHONPYCACHEPREFIX=/tmp/build/pycache
-            export RUSTUP_HOME=/tmp/build/rustup
-            export CARGO_HOME=/tmp/build/cargo
-            export PATH="/tmp/build/cargo/bin:$PATH"
+            export RUSTUP_HOME="${RUSTUP_HOME:-/opt/toolchain/rustup}"
+            export CARGO_HOME="${CARGO_HOME:-/opt/toolchain/cargo}"
+            export PATH="/opt/toolchain/cargo/bin:$PATH"
             export RUNNER_TEMP=/tmp/build
             export RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.100.1}"
-            export BAZEL_JOBS="${BAZEL_JOBS:-8}"
-            export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
-            export ZSTD_NBTHREADS="${ZSTD_NBTHREADS:-8}"
+            export BAZEL_JOBS="${BAZEL_JOBS:-12}"
+            export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
+            export ZSTD_NBTHREADS="${ZSTD_NBTHREADS:-6}"
             export GIT_HTTP_LOW_SPEED_LIMIT=10240
             export GIT_HTTP_LOW_SPEED_TIME=120
             cleanup_build_env() {
@@ -1435,14 +1491,14 @@
             trap 'exit 130' INT
             # CNB 会在 stage 超过 10 分钟无 stdout 时强制关闭（CNB #cnb-6u0-1kac2ndtf）。
             # 后台心跳（独立进程组）保证 repo sync / Kleaf 长静默阶段持续有输出。
-            HEARTBEAT_CMD='i=0; while [ "$i" -lt 80 ]; do sleep 60; i=$((i + 1)); printf "[heartbeat] %s stage-build-and-verify still running\n" "$(date -u +%FT%TZ)"; done'
+            HEARTBEAT_CMD='i=0; while [ "$i" -lt 95 ]; do sleep 60; i=$((i + 1)); printf "[heartbeat] %s stage-build-and-verify still running\n" "$(date -u +%FT%TZ)"; done'
             if command -v setsid >/dev/null 2>&1; then
               setsid sh -c "$HEARTBEAT_CMD" &
             else
               sh -c "$HEARTBEAT_CMD" &
             fi
             HEARTBEAT_PID=$!
-            echo "== 0. 64C/16C 构建资源与 /tmp 空间预检 =="
+            echo "== 0. 16C 构建资源与 /tmp 空间预检 =="
             nproc || true
             free -h || true
             df -hT / /tmp || true
@@ -1458,23 +1514,25 @@
               echo "ERROR: /tmp 可用空间不足 35 GiB（当前 ${TMP_AVAIL_KB} KiB），中止构建防止爆盘/OOM" >&2
               exit 1
             fi
-            echo "== 1. 安装构建主机工具 =="
-            apt-get update
-            if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
-              (
-                cd /tmp/build/tmp
-                rm -f tzdata_*.deb
-                apt-get download tzdata
-                dpkg --unpack tzdata_*.deb
-                rm -f tzdata_*.deb
-                printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
-                dpkg --configure tzdata
-              )
+            echo "== 1. 检查/安装构建主机工具（预构建工具链镜像命中即跳过，保留最小回退）=="
+            if ! command -v repo >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1 || ! command -v lz4 >/dev/null 2>&1 || ! command -v cc >/dev/null 2>&1; then
+              apt-get update
+              if ! dpkg -s tzdata >/dev/null 2>&1 && grep -q ' /etc/localtime ' /proc/self/mountinfo 2>/dev/null; then
+                (
+                  cd /tmp/build/tmp
+                  rm -f tzdata_*.deb
+                  apt-get download tzdata
+                  dpkg --unpack tzdata_*.deb
+                  rm -f tzdata_*.deb
+                  printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
+                  dpkg --configure tzdata
+                )
+              fi
+              apt-get install -y --no-install-recommends \
+                repo rsync lz4 zstd cpio kmod openssl binutils android-sdk-libsparse-utils \
+                bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
+                openssh-client sudo build-essential pkg-config procps
             fi
-            apt-get install -y --no-install-recommends \
-              repo rsync lz4 zstd cpio kmod openssl binutils android-sdk-libsparse-utils \
-              bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
-              openssh-client sudo build-essential pkg-config procps
             repo --version
             # ubuntu:24.04 基础镜像不含 git；git config 必须在 apt-get install git 之后执行，
             # 否则 set -eu 下会以 exit 127 立即中止（CNB #50637192965 根因）。
@@ -1496,21 +1554,22 @@
             fi
             python3 -m py_compile scripts/*.py tests/*.py
 
-            echo "== 3. Rust 1.100.1（RUSTUP_HOME/CARGO_HOME 均位于 /tmp/build）=="
-            if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
-              curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --connect-timeout 20 --max-time 600 --retry 3 --retry-delay 2 --retry-all-errors -o /tmp/build/rustup-init https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init
-              echo "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13  /tmp/build/rustup-init" | sha256sum -c -
-              chmod +x /tmp/build/rustup-init
-              /tmp/build/rustup-init -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
-              rm -f /tmp/build/rustup-init
+            echo "== 3. Rust ${RUST_TOOLCHAIN}（预构建工具链镜像命中即跳过，保留最小回退）=="
+            if ! rustc --version 2>/dev/null | grep -q -- "${RUST_TOOLCHAIN}"; then
+              if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
+                curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --connect-timeout 20 --max-time 600 --retry 3 --retry-delay 2 --retry-all-errors -o /tmp/build/rustup-init https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init
+                echo "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13  /tmp/build/rustup-init" | sha256sum -c -
+                chmod +x /tmp/build/rustup-init
+                /tmp/build/rustup-init -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+                rm -f /tmp/build/rustup-init
+              fi
+              rustup target add --toolchain "$RUST_TOOLCHAIN" aarch64-linux-android || true
             fi
-            rustup toolchain list | grep -q "^${RUST_TOOLCHAIN}-" || rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-            rustup target add --toolchain "$RUST_TOOLCHAIN" aarch64-linux-android
             rustc --version
             cargo --version
 
             echo "== 4. Android NDK r27c（Google 官方仅发布 linux-x86_64 包）=="
-            NDK_DIR=/tmp/build/ndk/27.2.12479018
+            NDK_DIR="${ANDROID_NDK_HOME:-/opt/toolchain/ndk/27.2.12479018}"
             if [ ! -d "$NDK_DIR" ]; then
               rm -rf /tmp/build/ndk
               mkdir -p /tmp/build/ndk
@@ -1678,6 +1737,8 @@
               echo "ERROR: 打包产物中发现私钥扩展名文件" >&2
               exit 1
             fi
+            echo "== 13. 将 11 项 Phase 1 产物直出到 CNB Release（仅在 CNB 内、Token 存在时；缺凭据自动跳过）=="
+            python3 /workspace/scripts/cnb_publish_release.py /tmp/build/artifacts
             ls -lh
             echo "stage-build-and-verify 完成：产物已校验（退出前将自动清理 /tmp/build）"
         - name: stage-workspace-hygiene

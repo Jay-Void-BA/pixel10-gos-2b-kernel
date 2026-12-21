@@ -248,12 +248,13 @@ jobs:
           CNB_TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           CNB_EXPECTED_STAGES: ${{ steps.events.outputs.expected_stages }}
           CNB_EXTRA_ENV_JSON: ${{ steps.extra_env.outputs.extra_env }}
-          # 64 核 kernel-x86 验证构建：.cnb.yml stage timeout 80m + hygiene 10m = 90m 轮询上限（5400s），最坏消耗 64×5400=345600 核秒（含 keepAlive 仍 <=390000）-> 预留 390000 核秒（108.3 核时）
-          # 16 核 CI 池 kernel-x86：最坏消耗 16×5400=86400 核秒 -> 预留 90000 核秒（25 核时）；lint-arm64 预留 36000 核秒（10 核时）
+          # 16 核 kernel-x86 验证构建（devpool Tier1，含 vscode/keepAlive）：.cnb.yml stage timeout 90m（5400s）+ hygiene 10m（600s）= 100m 轮询上限（6000s）；
+          #   最坏消耗 16×(5400+600+600 keepAlive)=16×6600=105600 核秒（≈29.3 核时）-> 预留 105600。
+          # 16 核 kernel-x86（cipool Tier2，无 vscode 无 keepAlive）：16×(5400+600)=16×6000=96000 核秒 -> 预留 96000；lint-arm64 预留 36000 核秒（10 核时）。
           # 注：.cnb.yml 的 3 条 x86 pipeline 不再在静态 env 声明 INPUT_*，改由本工作流 build/start env 透传并由脚本 ${INPUT_*:-default} 兜底，避免覆盖触发参数。
-          CNB_POLL_TIMEOUT_SEC: ${{ steps.events.outputs.effective_mode == 'kernel-x86' && '5400' || '1800' }}
-          CNB_DEV_RESERVE_SEC: ${{ steps.events.outputs.effective_mode == 'kernel-x86' && '390000' || '72000' }}
-          CNB_CI_RESERVE_SEC: ${{ steps.events.outputs.effective_mode == 'kernel-x86' && '90000' || '36000' }}
+          CNB_POLL_TIMEOUT_SEC: ${{ steps.events.outputs.effective_mode == 'kernel-x86' && '6000' || '1800' }}
+          CNB_DEV_RESERVE_SEC: ${{ steps.events.outputs.effective_mode == 'kernel-x86' && '105600' || '72000' }}
+          CNB_CI_RESERVE_SEC: ${{ steps.events.outputs.effective_mode == 'kernel-x86' && '96000' || '36000' }}
         run: bash .github/scripts/cnb-dispatch.sh
 
   # ---------------------------------------------------------------------------

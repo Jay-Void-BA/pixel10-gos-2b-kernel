@@ -1,0 +1,65 @@
+# syntax=docker/dockerfile:1.7
+# ---------------------------------------------------------------------------
+# CNB x86_64 Kleaf/KernelSU 内核构建工具链镜像（预构建缓存，加速 CNB 冷启动）
+#
+# 目的：把 apt 依赖 / Rust 1.100.1 / Android NDK r27c 固化进一份可缓存的镜像，
+#       由 CNB 原生 `docker:cache` 任务按 Dockerfile 内容哈希自动构建与复用，
+#       避免每条 x86 Pipeline 每次从裸 ubuntu:24.04 重新联网装包（省核时）。
+#
+# 安全边界（务必保持）：
+#   * 本镜像只包含公开开源工具链，绝不含任何离线签名私钥
+#     （avb.key / ota.key / *.pem / *.pk8 永不进入仓库、镜像或构建上下文）。
+#   * 所有外部下载强制 HTTPS + 固定版本 + 哈希锚定（rustup-init SHA-256、NDK SHA-1 + Pkg.Revision）。
+#   * 零华为生态镜像源，零个人 PII 路径；apt 源统一改写为 https。
+#   * 工具链统一位于 /opt/toolchain，与构建临时目录 /tmp/build 完全隔离，
+#     cleanup_build_env 清理 /tmp/build 时不会误删工具链。
+# ---------------------------------------------------------------------------
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    RUSTUP_HOME=/opt/toolchain/rustup \
+    CARGO_HOME=/opt/toolchain/cargo \
+    ANDROID_NDK_HOME=/opt/toolchain/ndk/27.2.12479018 \
+    ANDROID_NDK_ROOT=/opt/toolchain/ndk/27.2.12479018 \
+    PATH="/opt/toolchain/cargo/bin:${PATH}"
+
+# 版本与哈希锚点（升级时必须同步更新；versionBy 命中 Dockerfile 内容哈希会自动重建镜像）
+ARG RUST_TOOLCHAIN=1.100.1
+ARG RUSTUP_INIT_SHA256=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
+ARG NDK_ZIP_SHA1=090e8083a715fdb1a3e402d0763c388abb03fb4e
+ARG NDK_URL=https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+
+# 1) 基础构建依赖：apt 源强制 https，固定不装推荐包，随后清空列表减小镜像
+RUN sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      repo rsync lz4 zstd cpio kmod openssl binutils android-sdk-libsparse-utils \
+      bc bison flex libssl-dev libelf-dev ca-certificates curl git python3 unzip file \
+      openssh-client sudo build-essential pkg-config procps \
+ && rm -rf /var/lib/apt/lists/*
+
+# 2) Rust 1.100.1：使用固定版本的 rustup-init 安装器（HTTPS + SHA-256 锚定）
+RUN curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+      --connect-timeout 20 --max-time 600 --retry 3 --retry-delay 2 --retry-all-errors \
+      -o /tmp/rustup-init \
+      https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init \
+ && echo "${RUSTUP_INIT_SHA256}  /tmp/rustup-init" | sha256sum -c - \
+ && chmod +x /tmp/rustup-init \
+ && /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
+ && rustup target add --toolchain "${RUST_TOOLCHAIN}" aarch64-linux-android \
+ && rm -f /tmp/rustup-init
+
+# 3) Android NDK r27c：HTTPS + SHA-1 锚定 + Pkg.Revision 精确断言（Google 仅发布 linux-x86_64 包）
+RUN mkdir -p /opt/toolchain/ndk \
+ && curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+      --connect-timeout 20 --max-time 900 --retry 3 --retry-delay 2 --retry-all-errors \
+      -o /tmp/android-ndk-r27c-linux.zip "${NDK_URL}" \
+ && echo "${NDK_ZIP_SHA1}  /tmp/android-ndk-r27c-linux.zip" | sha1sum -c - \
+ && unzip -q /tmp/android-ndk-r27c-linux.zip -d /opt/toolchain/ndk \
+ && mv /opt/toolchain/ndk/android-ndk-r27c "${ANDROID_NDK_HOME}" \
+ && grep -q '^Pkg\.Revision = 27\.2\.12479018$' "${ANDROID_NDK_HOME}/source.properties" \
+ && rm -f /tmp/android-ndk-r27c-linux.zip
+
+# 4) 就位断言：工具链与交叉编译 clang 必须可执行
+RUN rustc --version && cargo --version \
+ && "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version

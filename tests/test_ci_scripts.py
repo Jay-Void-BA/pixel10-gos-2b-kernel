@@ -1252,8 +1252,9 @@ class TestRepoShellAntiBrickGuards(unittest.TestCase):
         # Must export GITHUB_REPOSITORY for resolve_upstream.py dedup and shutdown Bazel + cleanup /tmp/build
         self.assertEqual(cnb_text.count('GITHUB_REPOSITORY: "Jay-Void-BA/pixel10-gos-2b-kernel"'), 3)
         self.assertGreaterEqual(cnb_text.count('tools/bazel" shutdown || true'), 3)
-        # 仅 devpool x86 保留 64 核；web x86 与 cipool 对齐为 16 核，避免单次烧穿 160h 构建池。
-        self.assertEqual(cnb_text.count("cpus: 64"), 1)
+        # 3 条 x86 pipeline 统一降为 16 核（devpool 原 64 核 → 16 核，与 cipool/web 对齐，避免空烧核时）。
+        self.assertEqual(cnb_text.count("cpus: 64"), 0)
+        self.assertEqual(cnb_text.count("cpus: 16"), 3)
         self.assertEqual(cnb_text.count("cpus: 4"), 3)
         self.assertEqual(cnb_text.count("        BAZEL_JOBS:"), 3)
         self.assertEqual(cnb_text.count("        CARGO_BUILD_JOBS:"), 3)
@@ -1264,7 +1265,7 @@ class TestRepoShellAntiBrickGuards(unittest.TestCase):
         self.assertEqual(cnb_text.count("trap 'exit 143' TERM"), 3)
         self.assertEqual(cnb_text.count("trap 'exit 130' INT"), 3)
         self.assertEqual(cnb_text.count('case "$TMP_AVAIL_KB" in'), 3)
-        self.assertNotIn("1600h 开发池：x86_64 16 核", cnb_text)
+        self.assertNotIn("x86_64 64 核", cnb_text)
         self.assertGreaterEqual(cnb_text.count("rm -rf /tmp/build"), 6)
 
     def test_cnb_yml_stage_scripts_are_in_sync_and_input_defaults_are_present(self):
@@ -1319,14 +1320,16 @@ class TestRepoShellAntiBrickGuards(unittest.TestCase):
                 "  web_trigger_build_kernel_x86:",
             },
         )
-        # 超时与心跳轮次锁定：x86 build 80m（+ hygiene 10m = 90m 轮询窗口），lint 15m，hygiene 10m。
-        self.assertEqual(cnb_text.count("          timeout: 80m"), 3)
+        # 超时与心跳轮次锁定：x86 build 90m（+ hygiene 10m = 100m 轮询窗口），toolchain-cache 25m，lint 15m，hygiene 10m。
+        self.assertEqual(cnb_text.count("          timeout: 90m"), 3)
+        self.assertEqual(cnb_text.count("          timeout: 25m"), 3)
         self.assertEqual(cnb_text.count("          timeout: 15m"), 3)
         self.assertEqual(cnb_text.count("          timeout: 10m"), 6)
-        self.assertEqual(cnb_text.count('-lt 80 ]; do sleep 60;'), 3)
-        self.assertEqual(cnb_text.count('        BAZEL_JOBS: "24"'), 1)
-        self.assertEqual(cnb_text.count('        BAZEL_JOBS: "8"'), 2)
-        self.assertEqual(cnb_text.count("        cpus: 16"), 2)
+        self.assertEqual(cnb_text.count('-lt 95 ]; do sleep 60;'), 3)
+        self.assertEqual(cnb_text.count('        BAZEL_JOBS: "12"'), 3)
+        self.assertEqual(cnb_text.count('        CARGO_BUILD_JOBS: "6"'), 3)
+        self.assertEqual(cnb_text.count('        ZSTD_NBTHREADS: "6"'), 3)
+        self.assertEqual(cnb_text.count("        cpus: 16"), 3)
         for key in (
             "INPUT_KERNEL_TAG",
             "INPUT_KERNEL_SHA",
@@ -1474,11 +1477,12 @@ class TestRepoShellAntiBrickGuards(unittest.TestCase):
         self.assertIn("*assword*)", dispatch_wf)
         self.assertIn("if: always()", dispatch_wf)
         self.assertIn("signing_key.pem", dispatch_wf)
-        # 64C x (80m build + 10m hygiene) = 384000 core-sec -> dev reserve >= 390000;
-        # 16C x (80m build + 10m hygiene) = 86400 core-sec -> CI reserve >= 90000 (within 5400s poll window).
-        self.assertIn("'390000'", dispatch_wf)
+        # 16C x (90m build + 10m hygiene + 10m keepAlive) = 16x6600 = 105600 core-sec -> dev reserve 105600;
+        # 16C x (90m build + 10m hygiene) = 16x6000 = 96000 core-sec -> CI reserve 96000 (within 6000s poll window).
+        self.assertIn("'105600'", dispatch_wf)
         self.assertIn("CNB_CI_RESERVE_SEC:", dispatch_wf)
-        self.assertIn("'90000'", dispatch_wf)
+        self.assertIn("'96000'", dispatch_wf)
+        self.assertIn("'6000'", dispatch_wf)
 
         dispatch_sh = (REPO_ROOT / ".github" / "scripts" / "cnb-dispatch.sh").read_text(encoding="utf-8")
         self.assertIn('BUSINESS_SUCCESS" -ne "$BUSINESS_TOTAL"', dispatch_sh)
@@ -1658,6 +1662,208 @@ class TestOfflinePatchOtaGuards(unittest.TestCase):
         self.assertIn("slot-unbootable", sop_txt)
         self.assertIn("NeoZygisk", sop_txt)
 
+
+
+class TestCnb16CoreToolchainAndPublish(unittest.TestCase):
+    """Guards for 16-core unification, CNB-side toolchain cache, and CNB direct 11-artifact publishing."""
+
+    def _x86_scripts(self):
+        import re
+
+        lines = (REPO_ROOT / ".cnb.yml").read_text(encoding="utf-8").splitlines()
+        scripts = []
+        for index, line in enumerate(lines):
+            if line.strip() != "- name: stage-build-and-verify":
+                continue
+            j = index + 1
+            while j < len(lines) and not re.match(r"^\s+script: \|\s*$", lines[j]):
+                j += 1
+            if j >= len(lines):
+                continue
+            indent = len(lines[j]) - len(lines[j].lstrip()) + 2
+            body = []
+            k = j + 1
+            while k < len(lines):
+                cur = lines[k]
+                if cur.strip() and (len(cur) - len(cur.lstrip())) < indent:
+                    break
+                body.append(cur[indent:] if cur.strip() else "")
+                k += 1
+            script = "\n".join(body)
+            if "build_muzel.sh" in script:
+                scripts.append(script)
+        return scripts
+
+    def test_cnb_x86_16core_toolchain_and_publish_gates(self):
+        cnb_text = (REPO_ROOT / ".cnb.yml").read_text(encoding="utf-8")
+        # 16-core unified across the 3 x86 pipelines.
+        self.assertEqual(cnb_text.count("        cpus: 16"), 3)
+        self.assertEqual(cnb_text.count("        cpus: 64"), 0)
+        self.assertEqual(cnb_text.count('        BAZEL_JOBS: "12"'), 3)
+        self.assertEqual(cnb_text.count('        CARGO_BUILD_JOBS: "6"'), 3)
+        self.assertEqual(cnb_text.count('        ZSTD_NBTHREADS: "6"'), 3)
+        self.assertEqual(cnb_text.count("          timeout: 90m"), 3)
+        self.assertEqual(cnb_text.count("-lt 95 ]; do sleep 60;"), 3)
+        # CNB-side toolchain cache: one docker:cache stage per x86 pipeline.
+        self.assertEqual(cnb_text.count("        - name: toolchain-cache"), 3)
+        self.assertEqual(cnb_text.count("          type: docker:cache"), 3)
+        self.assertEqual(cnb_text.count("          image: $TOOLCHAIN_IMAGE"), 3)
+        self.assertEqual(cnb_text.count("docker/Dockerfile.cnb-x86"), 10)
+        # Zero Huawei mirrors / PII in the new config.
+        self.assertNotRegex(cnb_text.lower(), r"huaweicloud|myhuaweicloud|huawei\.com")
+        self.assertNotRegex(cnb_text, r"/Users/|/home/[A-Za-z]")
+
+        x86 = self._x86_scripts()
+        self.assertEqual(len(x86), 3)
+        self.assertEqual(len(set(x86)), 1, "3 x86 stage scripts drifted")
+        for script in x86:
+            # Publish runs strictly AFTER sha256sum -c and the zero-private-key gate.
+            self.assertIn("cnb_publish_release.py", script)
+            self.assertGreater(script.find("cnb_publish_release.py"), script.find("sha256sum -c SHA256SUMS.txt"))
+            self.assertGreater(script.find("cnb_publish_release.py"), script.find("-name '*.pem'"))
+            # Toolchain moved to /opt/toolchain (image), build dir stays /tmp/build.
+            self.assertIn("/opt/toolchain", script)
+            self.assertGreaterEqual(script.count("/opt/toolchain"), 3)
+            self.assertIn("/tmp/build", script)
+            # cleanup_build_env unchanged: bazzel shutdown + shred signing_key.pem + rm /tmp/build + bazel cache.
+            self.assertIn("trap cleanup_build_env EXIT", script)
+            self.assertIn("tools/bazel\" shutdown || true", script)
+            self.assertIn("signing_key.pem", script)
+            self.assertIn("rm -rf /tmp/build /root/.cache/bazel", script)
+            # apt-get install + build-essential retained inside the "命中即跳过" fallback.
+            self.assertIn("command -v repo", script)
+            self.assertIn("build-essential", script)
+            # No SIGPIPE-prone find | grep -q.
+            self.assertNotRegex(script, r"\bfind\b[^\n|]*\|\s*grep\s+[^\n]*-[a-zA-Z]*q")
+
+    def test_cnb_dockerfile_supply_chain(self):
+        df = (REPO_ROOT / "docker" / "Dockerfile.cnb-x86").read_text(encoding="utf-8")
+        # Pinned versions + hash anchors for both remote toolchains.
+        self.assertIn("https://dl.google.com/android/repository/android-ndk-r27c-linux.zip", df)
+        self.assertIn("090e8083a715fdb1a3e402d0763c388abb03fb4e", df)
+        self.assertIn("dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13", df)
+        self.assertIn("sha256sum -c -", df)
+        self.assertIn("sha1sum -c -", df)
+        self.assertIn("Pkg\\.Revision = 27\\.2\\.12479018", df)
+        self.assertIn("1.100.1", df)
+        self.assertIn("27.2.12479018", df)
+        self.assertIn("/opt/toolchain", df)
+        # All remote downloads HTTPS; apt sources rewritten to https.
+        self.assertIn("dl.google.com", df)
+        self.assertIn("static.rust-lang.org", df)
+        # Zero Huawei mirrors / PII / embedded private keys (comments may *name* forbidden
+        # extensions, so only assert no real PEM private-key marker or key-file suffix is present).
+        self.assertNotRegex(df.lower(), r"huaweicloud|myhuaweicloud|huawei\.com")
+        self.assertNotRegex(df, r"/Users/|/home/[A-Za-z]")
+        self.assertNotRegex(df.lower(), r"begin [a-z0-9 ]*private key")
+
+    def test_publish_script_token_never_in_argv(self):
+        txt = (REPO_ROOT / "scripts" / "cnb_publish_release.py").read_text(encoding="utf-8")
+        # Token must only travel in the Authorization header sourced from the environment.
+        self.assertIn("Authorization", txt)
+        self.assertIn("Bearer", txt)
+        self.assertIn('os.environ.get("CNB_TOKEN"', txt)
+        # Must not shell out with the token in argv.
+        self.assertNotIn("subprocess", txt)
+        self.assertNotIn("os.system", txt)
+
+
+class TestCnbPublishReleaseBehavior(unittest.TestCase):
+    """Black-box tests for scripts/cnb_publish_release.py pre-upload gates (dry-run, no network)."""
+
+    PUBLISH = REPO_ROOT / "scripts" / "cnb_publish_release.py"
+    NAMES = [
+        "Image.lz4", "dtb.img", "dtbo.img", "kernelsu.ko", "ksuinit-aarch64",
+        "signed-modules.tar.zst", "signing_key.x509", "muzel.config",
+        "KSU_SYMBOL_AUDIT.txt", "BUILD_INFO.txt",
+    ]
+    DEFAULT_BI = (
+        b"kernel_release=6.18.1-muzel-4k\nkernel_pixel_tag=2026120100\n"
+        b"kernel_pixel_sha=" + b"a" * 40 + b"\nksu_version=32767\n"
+    )
+
+    def _fixture(self, root: Path, build_info: bytes = None) -> None:
+        contents = {}
+        for name in self.NAMES:
+            contents[name] = (build_info if (name == "BUILD_INFO.txt" and build_info is not None) else self.DEFAULT_BI) if name == "BUILD_INFO.txt" else (name + "-dummy").encode()
+        for name, blob in contents.items():
+            (root / name).write_bytes(blob)
+        sums = [f"{hashlib.sha256(contents[n]).hexdigest()}  {n}" for n in self.NAMES]
+        (root / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
+
+    def _run(self, directory: str, extra_env: dict = None):
+        env = {"PATH": "/usr/bin:/bin", "CNB_PUBLISH_DRY_RUN": "1"}
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [sys.executable, "-B", str(self.PUBLISH), directory],
+            capture_output=True, text=True, env=env,
+        )
+
+    def test_dry_run_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._fixture(Path(tmp))
+            res = self._run(tmp)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("DRY-RUN", res.stdout)
+            self.assertIn("cnb-phase1-6.18.1-muzel-4k-aaaaaaaa", res.stdout)
+
+    def test_rejects_extra_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._fixture(Path(tmp))
+            (Path(tmp) / "evil.bin").write_bytes(b"x")
+            res = self._run(tmp)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("白名单外", res.stderr)
+
+    def test_rejects_missing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._fixture(Path(tmp))
+            (Path(tmp) / "ksuinit-aarch64").unlink()
+            res = self._run(tmp)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("缺少", res.stderr)
+
+    def test_rejects_private_key_extension(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._fixture(Path(tmp))
+            (Path(tmp) / "leak.pem").write_bytes(b"-----BEGIN PRIVATE KEY-----\n")
+            res = self._run(tmp)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("私钥", res.stderr)
+
+    def test_rejects_private_key_content_sniff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._fixture(Path(tmp))
+            # Overwrite a whitelisted file with PEM private-key content (sniff must catch before sha check).
+            (Path(tmp) / "KSU_SYMBOL_AUDIT.txt").write_bytes(b"-----BEGIN PRIVATE KEY-----\nAAAA\n")
+            res = self._run(tmp)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("PEM", res.stderr)
+
+    def test_rejects_tampered_sha(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._fixture(Path(tmp))
+            (Path(tmp) / "kernelsu.ko").write_bytes(b"tampered-content")
+            res = self._run(tmp)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("不符", res.stderr)
+
+    def test_rejects_dangerous_tag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_bi = b"kernel_release=6.18;rm -rf\nkernel_pixel_sha=" + b"b" * 40 + b"\n"
+            self._fixture(Path(tmp), build_info=bad_bi)
+            res = self._run(tmp)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("kernel_release 非法", res.stderr)
+
+    def test_dry_run_never_prints_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._fixture(Path(tmp))
+            secret = "s3cr3t-token-should-not-appear"
+            res = self._run(tmp, extra_env={"CNB_TOKEN": secret})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertNotIn(secret, res.stdout + res.stderr)
 
 
 if __name__ == "__main__":

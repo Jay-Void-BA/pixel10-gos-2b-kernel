@@ -162,13 +162,13 @@ stop_workspace() {
     done
 
     WORKSPACE_CLEANUP_ATTEMPTED=1
-    log "警告：workspace 清理未完全成功（stop_ok=${stop_ok}, delete_ok=${delete_ok}, sn=${sn}），请立即在 CNB 控制台核查工作区释放以防 64 核持续计费！"
-    echo "::warning::CNB workspace cleanup incomplete (sn=${sn}, stop_ok=${stop_ok}, delete_ok=${delete_ok}) — check CNB console to prevent 64C billing leak!" >&2
+    log "警告：workspace 清理未完全成功（stop_ok=${stop_ok}, delete_ok=${delete_ok}, sn=${sn}），请立即在 CNB 控制台核查工作区释放以防对应核数持续计费！"
+    echo "::warning::CNB workspace cleanup incomplete (sn=${sn}, stop_ok=${stop_ok}, delete_ok=${delete_ok}) — check CNB console to prevent runner billing leak!" >&2
     if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
         {
             echo "### ⚠️ CNB 工作区自动清理未完全成功"
             echo "- \`sn=${sn}\` (\`stop_ok=${stop_ok}\`, \`delete_ok=${delete_ok}\`)"
-            echo "- 请立即在 CNB 控制台确认该工作区已停止并删除，避免 64 核持续计费。"
+            echo "- 请立即在 CNB 控制台确认该工作区已停止并删除，避免对应核数持续计费。"
         } >> "$GITHUB_STEP_SUMMARY" || true
     fi
 }
