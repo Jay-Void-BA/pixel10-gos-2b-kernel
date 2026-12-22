@@ -34,6 +34,7 @@ import re
 import sys
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 # Exact, ordered Phase-1 whitelist; must match verify_and_package.sh SHA256SUMS.txt (10 entries) + SHA256SUMS.txt.
 WHITELIST = (
@@ -319,8 +320,15 @@ class CnbApi:
         except urllib.error.URLError:
             return 599
 
-    def confirm(self, verify_url: str):
-        req = urllib.request.Request(verify_url, data=b"", method="POST")
+    def _confirm_post(self, verify_url: str, with_auth: bool):
+        headers = {"Accept": "application/vnd.cnb.api+json"}
+        if with_auth:
+            # The verify endpoint is the CNB control-plane "asset-upload-confirmation"
+            # API on api.cnb.cool; it requires the bearer token. Without it the server
+            # answers `HTTP 401 {"errcode":16,"errmsg":"... the user is not logged in."}`
+            # (observed in CNB run 51021342244 / stage cnb-nsu-1kaeh019n).
+            headers["Authorization"] = f"Bearer {self.token}"
+        req = urllib.request.Request(verify_url, data=b"", method="POST", headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=120) as resp:
                 return resp.status
@@ -328,6 +336,26 @@ class CnbApi:
             return exc.code
         except urllib.error.URLError:
             return 599
+
+    def confirm(self, verify_url: str):
+        # Split the two CNB URLs by trust domain:
+        #   * upload_url  -> asset.cnb.cool (presigned object storage) -> PUT with NO auth
+        #     (put_bytes), never carries the token;
+        #   * verify_url  -> api.cnb.cool control plane -> POST that REQUIRES the bearer
+        #     token. Attach the token ONLY when the verify host matches the configured
+        #     CNB API host, so the token can never be leaked to a storage/third-party
+        #     host even if the API returned an unexpected cross-origin verify_url.
+        try:
+            v = urlsplit(verify_url)
+            e = urlsplit(self.endpoint)
+            same_origin = (
+                (v.scheme or "").lower() == "https"
+                and (e.scheme or "").lower() == "https"
+                and (v.hostname or "").lower() == (e.hostname or "").lower()
+            )
+        except ValueError:
+            same_origin = False
+        return self._confirm_post(verify_url, with_auth=same_origin)
 
     def delete_asset(self, release_id: str, asset_id: str) -> bool:
         status, _ = self._request("DELETE", f"/-/releases/{release_id}/assets/{asset_id}")

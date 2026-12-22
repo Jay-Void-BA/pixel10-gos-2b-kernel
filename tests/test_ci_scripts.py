@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -2005,6 +2006,100 @@ class TestCnbPublishTargetCommitish(unittest.TestCase):
         self.assertTrue(captured["path"].endswith("/-/releases"))
         self.assertEqual(captured["body"]["target_commitish"], "d" * 40)
         self.assertEqual(captured["body"]["tag_name"], "cnb-phase1-x-aaaa")
+
+
+class TestCnbPublishConfirmAuth(unittest.TestCase):
+    """Regression: the CNB asset-upload *confirmation* endpoint (api.cnb.cool
+    control plane) requires the bearer token; an unauthenticated POST returns
+    HTTP 401 errcode 16 (observed in CNB run 51021342244). The presigned PUT host
+    (asset.cnb.cool) must never receive the token."""
+
+    def _resp(self, status):
+        class _R:
+            def __init__(self):
+                self.status = status
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        return _R()
+
+    def test_confirm_sends_bearer_to_cnb_api_host(self):
+        seen = []
+
+        def fake(req, timeout=0):
+            seen.append((req.full_url, req.get_header("Authorization")))
+            return self._resp(200)
+
+        api = cnb_publish_release.CnbApi("https://api.cnb.cool", "o/r", "tok-abc")
+        url = "https://api.cnb.cool/o/r/-/releases/1/asset-upload-confirmation/x/y"
+        with mock.patch.object(cnb_publish_release.urllib.request, "urlopen", side_effect=fake):
+            status = api.confirm(url)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], url)
+        self.assertEqual(seen[0][1], "Bearer tok-abc")
+
+    def test_confirm_never_sends_token_to_foreign_host(self):
+        seen = []
+
+        def fake(req, timeout=0):
+            seen.append(req.get_header("Authorization"))
+            return self._resp(204)
+
+        api = cnb_publish_release.CnbApi("https://api.cnb.cool", "o/r", "tok-abc")
+        with mock.patch.object(cnb_publish_release.urllib.request, "urlopen", side_effect=fake):
+            status = api.confirm("https://asset.cnb.cool/assets/t/xyz")
+        self.assertEqual(status, 204)
+        self.assertEqual(seen, [None])
+
+    def test_confirm_propagates_http_error_status(self):
+        def fake(req, timeout=0):
+            raise urllib.error.HTTPError(req.full_url, 401, "unauth", {}, None)
+
+        api = cnb_publish_release.CnbApi("https://api.cnb.cool", "o/r", "tok")
+        with mock.patch.object(cnb_publish_release.urllib.request, "urlopen", side_effect=fake):
+            status = api.confirm("https://api.cnb.cool/x")
+        self.assertEqual(status, 401)
+
+    def test_confirm_token_sent_for_uppercase_host(self):
+        seen = []
+
+        def fake(req, timeout=0):
+            seen.append(req.get_header("Authorization"))
+            return self._resp(200)
+
+        api = cnb_publish_release.CnbApi("https://api.cnb.cool", "o/r", "tok-abc")
+        with mock.patch.object(cnb_publish_release.urllib.request, "urlopen", side_effect=fake):
+            api.confirm("https://API.CNB.COOL/x")
+        self.assertEqual(seen, ["Bearer tok-abc"])
+
+    def test_confirm_no_token_on_http_scheme_downgrade(self):
+        seen = []
+
+        def fake(req, timeout=0):
+            seen.append(req.get_header("Authorization"))
+            return self._resp(200)
+
+        api = cnb_publish_release.CnbApi("https://api.cnb.cool", "o/r", "tok-abc")
+        with mock.patch.object(cnb_publish_release.urllib.request, "urlopen", side_effect=fake):
+            api.confirm("http://api.cnb.cool/x")
+        self.assertEqual(seen, [None])
+
+    def test_confirm_no_token_on_userinfo_trick(self):
+        seen = []
+
+        def fake(req, timeout=0):
+            seen.append(req.get_header("Authorization"))
+            return self._resp(200)
+
+        api = cnb_publish_release.CnbApi("https://api.cnb.cool", "o/r", "tok-abc")
+        with mock.patch.object(cnb_publish_release.urllib.request, "urlopen", side_effect=fake):
+            api.confirm("https://api.cnb.cool@evil.example/x")
+        self.assertEqual(seen, [None])
 
 
 if __name__ == "__main__":
