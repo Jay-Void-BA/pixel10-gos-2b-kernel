@@ -815,6 +815,9 @@
               exit 1
             fi
             echo "== 13. 将 11 项 Phase 1 产物直出到 CNB Release（仅在 CNB 内、Token 存在时；缺凭据自动跳过）=="
+            # CNB Releases API 强制要求 target_commitish（缺失 -> HTTP 400 errcode 2000001）。
+            # 用 CNB 工作区 /workspace 当前检出的提交（= 本次构建提交）作为目标，确定性且离线。
+            export RELEASE_TARGET_COMMITISH="$(git -C /workspace rev-parse HEAD)"
             python3 /workspace/scripts/cnb_publish_release.py /tmp/build/artifacts
             ls -lh
             echo "stage-build-and-verify 完成：产物已校验（退出前将自动清理 /tmp/build）"
@@ -1164,6 +1167,9 @@
               exit 1
             fi
             echo "== 13. 将 11 项 Phase 1 产物直出到 CNB Release（仅在 CNB 内、Token 存在时；缺凭据自动跳过）=="
+            # CNB Releases API 强制要求 target_commitish（缺失 -> HTTP 400 errcode 2000001）。
+            # 用 CNB 工作区 /workspace 当前检出的提交（= 本次构建提交）作为目标，确定性且离线。
+            export RELEASE_TARGET_COMMITISH="$(git -C /workspace rev-parse HEAD)"
             python3 /workspace/scripts/cnb_publish_release.py /tmp/build/artifacts
             ls -lh
             echo "stage-build-and-verify 完成：产物已校验（退出前将自动清理 /tmp/build）"
@@ -1738,6 +1744,9 @@
               exit 1
             fi
             echo "== 13. 将 11 项 Phase 1 产物直出到 CNB Release（仅在 CNB 内、Token 存在时；缺凭据自动跳过）=="
+            # CNB Releases API 强制要求 target_commitish（缺失 -> HTTP 400 errcode 2000001）。
+            # 用 CNB 工作区 /workspace 当前检出的提交（= 本次构建提交）作为目标，确定性且离线。
+            export RELEASE_TARGET_COMMITISH="$(git -C /workspace rev-parse HEAD)"
             python3 /workspace/scripts/cnb_publish_release.py /tmp/build/artifacts
             ls -lh
             echo "stage-build-and-verify 完成：产物已校验（退出前将自动清理 /tmp/build）"

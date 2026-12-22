@@ -52,6 +52,10 @@ WHITELIST = (
 PRIVATE_KEY_SUFFIXES = (".pem", ".key", ".pk8", ".p12", ".jks", ".keystore")
 TAG_SAFE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+# target_commitish: a 40-hex commit or a branch name. Reject leading '-', '..'
+# traversal and any shell/JSON-unsafe char (defense in depth; value goes in a JSON
+# body only, never argv/log).
+COMMITISH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 
 
 def fail(msg: str):
@@ -95,6 +99,33 @@ def derive_tag(build_info: dict) -> str:
     if len(tag) > 100 or not TAG_SAFE_RE.match(tag):
         fail(f"派生 tag 非法：{tag!r}")
     return tag
+
+
+def resolve_target_commitish() -> str:
+    """Resolve the `target_commitish` the CNB Releases API mandates.
+
+    The CNB `POST /-/releases` endpoint fails closed with
+    `HTTP 400 {"errcode":2000001,"errmsg":"target_commitish is required"}` when this
+    field is absent. Priority:
+      1. RELEASE_TARGET_COMMITISH  (set by the .cnb.yml stage from `git -C /workspace
+         rev-parse HEAD`, i.e. the exact commit being built — deterministic & offline).
+      2. CNB_COMMIT                (CNB predefined commit env, if present).
+      3. CNB_BRANCH               (CNB predefined branch env, branch name fallback).
+    Reject anything that is not a plain commit hash / branch name (no leading '-', no
+    '..' traversal, no shell/JSON-unsafe chars) so it is safe to place in the JSON body.
+    """
+    for key in ("RELEASE_TARGET_COMMITISH", "CNB_COMMIT", "CNB_BRANCH"):
+        value = os.environ.get(key, "").strip()
+        if not value:
+            continue
+        if ".." in value or value.startswith("-") or not COMMITISH_RE.match(value):
+            fail(f"{key} 值非法（拒绝路径穿越/注入），无法作为 target_commitish：{value!r}")
+        return value
+    fail(
+        "缺少 target_commitish：需要 RELEASE_TARGET_COMMITISH / CNB_COMMIT / CNB_BRANCH "
+        "之一（CNB Releases API 强制要求）"
+    )
+    return ""  # unreachable
 
 
 def verify_artifacts(directory: str) -> list:
@@ -244,8 +275,16 @@ class CnbApi:
             fail(f"查询 Release 失败：HTTP {status}: {payload[:300]}")
         return json.loads(payload)
 
-    def create_release(self, tag: str, name: str, body: str):
-        form = {"tag_name": tag, "name": name, "body": body, "draft": False, "prerelease": False}
+    def create_release(self, tag: str, name: str, body: str, target_commitish: str):
+        form = {
+            "tag_name": tag,
+            "name": name,
+            "body": body,
+            "draft": False,
+            "prerelease": False,
+            # CNB Releases API mandates this; without it -> HTTP 400 errcode 2000001.
+            "target_commitish": target_commitish,
+        }
         status, payload = self._request("POST", "/-/releases", body=form)
         if status in (200, 201):
             return json.loads(payload)
@@ -333,10 +372,11 @@ def main(argv: list) -> int:
         return 0
 
     api = CnbApi(endpoint, repo, token)
+    target_commitish = resolve_target_commitish()
     release = api.get_release_by_tag(tag)
     if release is None:
-        release = api.create_release(tag, name, body)
-        print(f"[cnb-publish] 已创建 CNB Release tag={tag} id={release.get('id')}")
+        release = api.create_release(tag, name, body, target_commitish)
+        print(f"[cnb-publish] 已创建 CNB Release tag={tag} id={release.get('id')} target_commitish={target_commitish}")
     else:
         print(f"[cnb-publish] 复用已存在 CNB Release tag={tag} id={release.get('id')}")
 

@@ -19,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import check_allowed_signers  # noqa: E402
+import cnb_publish_release  # noqa: E402
 import export_ksu_symbols  # noqa: E402
 import patch_ksu_mte  # noqa: E402
 import resolve_upstream  # noqa: E402
@@ -1721,6 +1722,12 @@ class TestCnb16CoreToolchainAndPublish(unittest.TestCase):
             self.assertIn("cnb_publish_release.py", script)
             self.assertGreater(script.find("cnb_publish_release.py"), script.find("sha256sum -c SHA256SUMS.txt"))
             self.assertGreater(script.find("cnb_publish_release.py"), script.find("-name '*.pem'"))
+            # Release target_commitish must be derived from the checked-out /workspace HEAD
+            # (deterministic inside CNB; the CNB Releases API rejects create without it:
+            #  HTTP 400 errcode 2000001 "target_commitish is required").
+            self.assertIn('RELEASE_TARGET_COMMITISH="$(git -C /workspace rev-parse HEAD)"', script)
+            self.assertGreater(script.find("RELEASE_TARGET_COMMITISH"), script.find("-name '*.pem'"))
+            self.assertLess(script.find("RELEASE_TARGET_COMMITISH"), script.find("cnb_publish_release.py"))
             # Toolchain moved to /opt/toolchain (image), build dir stays /tmp/build.
             self.assertIn("/opt/toolchain", script)
             self.assertGreaterEqual(script.count("/opt/toolchain"), 3)
@@ -1877,6 +1884,70 @@ class TestCnbPublishReleaseBehavior(unittest.TestCase):
             res = self._run(tmp, extra_env={"CNB_TOKEN": secret})
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertNotIn(secret, res.stdout + res.stderr)
+
+
+class TestCnbPublishTargetCommitish(unittest.TestCase):
+    """Regression: CNB Releases API mandates `target_commitish` (HTTP 400 errcode
+    2000001 without it). The resolver must be deterministic, injection-safe and the
+    create-release request body must carry it."""
+
+    def test_resolve_prefers_explicit_release_env(self):
+        env = {
+            "RELEASE_TARGET_COMMITISH": "a" * 40,
+            "CNB_COMMIT": "b" * 40,
+            "CNB_BRANCH": "some-branch",
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            self.assertEqual(cnb_publish_release.resolve_target_commitish(), "a" * 40)
+
+    def test_resolve_falls_back_to_cnb_commit_then_branch(self):
+        with mock.patch.dict(
+            os.environ,
+            {"RELEASE_TARGET_COMMITISH": "", "CNB_COMMIT": "c" * 40, "CNB_BRANCH": "br"},
+            clear=False,
+        ):
+            self.assertEqual(cnb_publish_release.resolve_target_commitish(), "c" * 40)
+        with mock.patch.dict(
+            os.environ,
+            {"RELEASE_TARGET_COMMITISH": "", "CNB_COMMIT": "", "CNB_BRANCH": "exp/some-branch"},
+            clear=False,
+        ):
+            self.assertEqual(cnb_publish_release.resolve_target_commitish(), "exp/some-branch")
+
+    def test_resolve_missing_fails_closed(self):
+        with mock.patch.dict(
+            os.environ,
+            {"RELEASE_TARGET_COMMITISH": "", "CNB_COMMIT": "", "CNB_BRANCH": ""},
+            clear=False,
+        ):
+            with self.assertRaises(SystemExit):
+                cnb_publish_release.resolve_target_commitish()
+
+    def test_resolve_rejects_path_traversal(self):
+        with mock.patch.dict(
+            os.environ,
+            {"RELEASE_TARGET_COMMITISH": "../../etc/passwd", "CNB_COMMIT": "", "CNB_BRANCH": ""},
+            clear=False,
+        ):
+            with self.assertRaises(SystemExit):
+                cnb_publish_release.resolve_target_commitish()
+
+    def test_create_release_includes_target_commitish(self):
+        captured = {}
+
+        def fake_request(method, path, body=None):
+            captured["method"] = method
+            captured["path"] = path
+            captured["body"] = body
+            return 200, '{"id": "rel-123", "assets": []}'
+
+        api = cnb_publish_release.CnbApi("https://api.example", "org/repo", "tok")
+        api._request = fake_request  # type: ignore[assignment]
+        api.create_release("cnb-phase1-x-aaaa", "name", "body", "d" * 40)
+        self.assertEqual(captured["method"], "POST")
+        self.assertTrue(captured["path"].endswith("/-/releases"))
+        self.assertEqual(captured["body"]["target_commitish"], "d" * 40)
+        self.assertEqual(captured["body"]["tag_name"], "cnb-phase1-x-aaaa")
 
 
 if __name__ == "__main__":
