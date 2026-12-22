@@ -202,6 +202,7 @@ jobs:
         id: extra_env
         env:
           MODE: ${{ steps.events.outputs.effective_mode }}
+          TARGET_BRANCH: ${{ github.event.pull_request.head.ref || github.ref_name }}
           INPUT_KERNEL_TAG: ${{ inputs.kernel_pixel_tag }}
           INPUT_KERNEL_SHA: ${{ inputs.kernel_pixel_sha }}
           INPUT_KSU_SHA: ${{ inputs.ksu_sha }}
@@ -225,6 +226,10 @@ jobs:
           )
           if os.environ.get("MODE", "") == "kernel-x86":
               payload = {key: os.environ.get(key, "") for key in keys}
+              # Branch name of the ref we just force-pushed & ls-remote-verified to CNB.
+              # cnb_publish_release.py uses it as target_commitish (a guaranteed-existing
+              # ref accepted by the CNB Releases API; avoids raw-SHA ref ambiguity).
+              payload["RELEASE_TARGET_BRANCH"] = os.environ.get("TARGET_BRANCH", "")
           else:
               payload = {}
 

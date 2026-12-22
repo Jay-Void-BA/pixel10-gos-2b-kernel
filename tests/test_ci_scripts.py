@@ -1833,6 +1833,30 @@ class TestCnbPublishReleaseBehavior(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("白名单外", res.stderr)
 
+    def test_rejects_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._fixture(Path(tmp))
+            os.symlink(os.path.join(tmp, "Image.lz4"), os.path.join(tmp, "link.lz4"))
+            res = self._run(tmp)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("符号链接", res.stderr)
+
+    def test_rejects_subdir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._fixture(Path(tmp))
+            (Path(tmp) / "nested").mkdir()
+            res = self._run(tmp)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("子目录", res.stderr)
+
+    def test_rejects_empty_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._fixture(Path(tmp))
+            (Path(tmp) / "kernelsu.ko").write_bytes(b"")
+            res = self._run(tmp)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("为空", res.stderr)
+
     def test_rejects_missing_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             self._fixture(Path(tmp))
@@ -1886,13 +1910,35 @@ class TestCnbPublishReleaseBehavior(unittest.TestCase):
             self.assertNotIn(secret, res.stdout + res.stderr)
 
 
+class TestCnbDispatchReleaseTarget(unittest.TestCase):
+    """The dispatch workflow must hand the CNB build a guaranteed-existing branch ref
+    for the Release `target_commitish` (CNB Releases API rejects create without it)."""
+
+    def test_dispatch_passes_release_target_branch(self):
+        wf = (REPO_ROOT / ".github" / "workflows" / "cnb-first-dispatch.yml").read_text(encoding="utf-8")
+        self.assertIn("RELEASE_TARGET_BRANCH", wf)
+        self.assertIn('payload["RELEASE_TARGET_BRANCH"]', wf)
+        self.assertIn("TARGET_BRANCH:", wf)
+
+
 class TestCnbPublishTargetCommitish(unittest.TestCase):
     """Regression: CNB Releases API mandates `target_commitish` (HTTP 400 errcode
     2000001 without it). The resolver must be deterministic, injection-safe and the
     create-release request body must carry it."""
 
+    def test_resolve_prefers_branch_over_sha(self):
+        env = {
+            "RELEASE_TARGET_BRANCH": "exp/some-branch",
+            "RELEASE_TARGET_COMMITISH": "a" * 40,
+            "CNB_COMMIT": "b" * 40,
+            "CNB_BRANCH": "other",
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            self.assertEqual(cnb_publish_release.resolve_target_commitish(), "exp/some-branch")
+
     def test_resolve_prefers_explicit_release_env(self):
         env = {
+            "RELEASE_TARGET_BRANCH": "",
             "RELEASE_TARGET_COMMITISH": "a" * 40,
             "CNB_COMMIT": "b" * 40,
             "CNB_BRANCH": "some-branch",
@@ -1900,16 +1946,18 @@ class TestCnbPublishTargetCommitish(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=False):
             self.assertEqual(cnb_publish_release.resolve_target_commitish(), "a" * 40)
 
-    def test_resolve_falls_back_to_cnb_commit_then_branch(self):
+    def test_resolve_falls_back_to_cnb_branch_then_commit(self):
+        # CNB_BRANCH (branch name) is preferred over CNB_COMMIT (sha); when branch is
+        # absent, fall back to CNB_COMMIT.
         with mock.patch.dict(
             os.environ,
-            {"RELEASE_TARGET_COMMITISH": "", "CNB_COMMIT": "c" * 40, "CNB_BRANCH": "br"},
+            {"RELEASE_TARGET_BRANCH": "", "RELEASE_TARGET_COMMITISH": "", "CNB_BRANCH": "", "CNB_COMMIT": "c" * 40},
             clear=False,
         ):
             self.assertEqual(cnb_publish_release.resolve_target_commitish(), "c" * 40)
         with mock.patch.dict(
             os.environ,
-            {"RELEASE_TARGET_COMMITISH": "", "CNB_COMMIT": "", "CNB_BRANCH": "exp/some-branch"},
+            {"RELEASE_TARGET_BRANCH": "", "RELEASE_TARGET_COMMITISH": "", "CNB_BRANCH": "exp/some-branch", "CNB_COMMIT": "c" * 40},
             clear=False,
         ):
             self.assertEqual(cnb_publish_release.resolve_target_commitish(), "exp/some-branch")
@@ -1917,7 +1965,7 @@ class TestCnbPublishTargetCommitish(unittest.TestCase):
     def test_resolve_missing_fails_closed(self):
         with mock.patch.dict(
             os.environ,
-            {"RELEASE_TARGET_COMMITISH": "", "CNB_COMMIT": "", "CNB_BRANCH": ""},
+            {"RELEASE_TARGET_BRANCH": "", "RELEASE_TARGET_COMMITISH": "", "CNB_COMMIT": "", "CNB_BRANCH": ""},
             clear=False,
         ):
             with self.assertRaises(SystemExit):
@@ -1926,7 +1974,16 @@ class TestCnbPublishTargetCommitish(unittest.TestCase):
     def test_resolve_rejects_path_traversal(self):
         with mock.patch.dict(
             os.environ,
-            {"RELEASE_TARGET_COMMITISH": "../../etc/passwd", "CNB_COMMIT": "", "CNB_BRANCH": ""},
+            {"RELEASE_TARGET_BRANCH": "../../etc/passwd", "RELEASE_TARGET_COMMITISH": "", "CNB_COMMIT": "", "CNB_BRANCH": ""},
+            clear=False,
+        ):
+            with self.assertRaises(SystemExit):
+                cnb_publish_release.resolve_target_commitish()
+
+    def test_resolve_rejects_literal_head(self):
+        with mock.patch.dict(
+            os.environ,
+            {"RELEASE_TARGET_BRANCH": "HEAD", "RELEASE_TARGET_COMMITISH": "", "CNB_COMMIT": "", "CNB_BRANCH": ""},
             clear=False,
         ):
             with self.assertRaises(SystemExit):

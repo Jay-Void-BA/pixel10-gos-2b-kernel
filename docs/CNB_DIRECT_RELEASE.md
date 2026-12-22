@@ -34,13 +34,39 @@ cd ./ci
 sha256sum -c SHA256SUMS.txt
 ```
 
+### 2.1（可选）一键下载脚本（零私钥接触）
+
+下载只需 CNB 访问令牌（`CNB_TOKEN`，仅作 HTTP 认证），**绝不涉及任何离线签名私钥**
+（`avb.key` / `ota.key` 等永远只留在本机）。CNB 的 Release 附件下载端点为
+`GET /{repo}/-/releases/download/{tag}/{filename}`（302 跳转到限时地址）：
+
+```bash
+REPO="sladjkhfjklashfas/pixel10-gos-2b-kernel"
+TAG="cnb-phase1-<kernel_release>-<kernel_pixel_sha8>"   # 以 Release 页面实际标签为准
+export CNB_TOKEN=...                                    # 仅经环境变量，绝不写到命令行参数
+mkdir -p ci && cd ci
+for f in Image.lz4 dtb.img dtbo.img kernelsu.ko ksuinit-aarch64 \
+         signed-modules.tar.zst signing_key.x509 muzel.config \
+         KSU_SYMBOL_AUDIT.txt BUILD_INFO.txt SHA256SUMS.txt; do
+  curl -fL --proto '=https' --retry 3 \
+    -H "Authorization: Bearer $CNB_TOKEN" \
+    "https://api.cnb.cool/$REPO/-/releases/download/$TAG/$f" -o "$f"
+done
+sha256sum -c SHA256SUMS.txt   # 11 项齐全且 SHA-256 一致才算下载成功
+```
+
+> 也可用 CNB CLI：`cnb releases get-releases-asset --repo <repo> --tag <tag> --filename <name>`
+> （先 `cnb login`）；或直接在 Release 网页逐个下载。三种方式都**不接触任何签名私钥**。
+
 ## 3. 本地离线 Phase 2 签名（私钥绝不上云）
 
-私钥（`avb.key` / `ota.key`）**只在本机使用**，永不进入仓库、CNB 或任何上传包：
+前置：本机需具备 `avbroot`、`afsr`、`ksud`（在 `PATH` 中）与 `python3`/`lz4`/`zstd`/`tar`，
+且工作目录空闲磁盘 ≥ 32 GiB。私钥（`avb.key` / `ota.key`）**只在本机使用**，永不进入仓库、
+CNB 或任何上传包：
 
 ```bash
 bash scripts/offline_patch_ota.sh \
-  --ci-dir ./ci \
+  --ci-dir ./ci --out-dir ./signed \
   --ota-in /path/to/official-ota.zip \
   --key-avb /path/to/avb.key --pkmd-avb /path/to/pkmd.bin \
   --key-ota /path/to/ota.key --cert-ota /path/to/ota.crt \
@@ -49,6 +75,7 @@ bash scripts/offline_patch_ota.sh \
   --current-bootloader=... --current-baseband=...
 ```
 
+`--out-dir`、`--ci-dir`、`--ota-in` 与四个密钥相关参数均**必填**（缺任一将 fail-closed 退出）。
 `offline_patch_ota.sh` 会做位对位 parity、AVB/回滚索引 fail-closed 校验、`payload.bin`
 36 分区 manifest parity，并在本地用离线私钥重签后产出可刷入的 OTA。
 

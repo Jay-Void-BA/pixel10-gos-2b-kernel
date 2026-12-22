@@ -102,28 +102,31 @@ def derive_tag(build_info: dict) -> str:
 
 
 def resolve_target_commitish() -> str:
-    """Resolve the `target_commitish` the CNB Releases API mandates.
+    """Resolve the `target_commitish` mandated by the CNB Releases API.
 
     The CNB `POST /-/releases` endpoint fails closed with
     `HTTP 400 {"errcode":2000001,"errmsg":"target_commitish is required"}` when this
-    field is absent. Priority:
-      1. RELEASE_TARGET_COMMITISH  (set by the .cnb.yml stage from `git -C /workspace
-         rev-parse HEAD`, i.e. the exact commit being built — deterministic & offline).
-      2. CNB_COMMIT                (CNB predefined commit env, if present).
-      3. CNB_BRANCH               (CNB predefined branch env, branch name fallback).
+    field is absent. The API accepts a commit hash OR a branch name. Priority:
+      1. RELEASE_TARGET_BRANCH     (branch name passed by the dispatch workflow; the
+         sync step force-pushes & ls-remote-verifies this exact ref in CNB, so it is a
+         guaranteed-existing ref — most compatible).
+      2. RELEASE_TARGET_COMMITISH  (set by the .cnb.yml stage from `git -C /workspace
+         rev-parse HEAD`, i.e. the exact commit being built; deterministic & offline).
+      3. CNB_BRANCH               (CNB predefined branch env).
+      4. CNB_COMMIT               (CNB predefined commit env).
     Reject anything that is not a plain commit hash / branch name (no leading '-', no
-    '..' traversal, no shell/JSON-unsafe chars) so it is safe to place in the JSON body.
+    '..' traversal, no shell/JSON-unsafe chars) so it is safe in the JSON body.
     """
-    for key in ("RELEASE_TARGET_COMMITISH", "CNB_COMMIT", "CNB_BRANCH"):
+    for key in ("RELEASE_TARGET_BRANCH", "RELEASE_TARGET_COMMITISH", "CNB_BRANCH", "CNB_COMMIT"):
         value = os.environ.get(key, "").strip()
         if not value:
             continue
-        if ".." in value or value.startswith("-") or not COMMITISH_RE.match(value):
+        if value == "HEAD" or ".." in value or value.startswith("-") or not COMMITISH_RE.match(value):
             fail(f"{key} 值非法（拒绝路径穿越/注入），无法作为 target_commitish：{value!r}")
         return value
     fail(
-        "缺少 target_commitish：需要 RELEASE_TARGET_COMMITISH / CNB_COMMIT / CNB_BRANCH "
-        "之一（CNB Releases API 强制要求）"
+        "缺少 target_commitish：需要 RELEASE_TARGET_BRANCH / RELEASE_TARGET_COMMITISH / "
+        "CNB_BRANCH / CNB_COMMIT 之一（CNB Releases API 强制要求）"
     )
     return ""  # unreachable
 
@@ -372,9 +375,11 @@ def main(argv: list) -> int:
         return 0
 
     api = CnbApi(endpoint, repo, token)
-    target_commitish = resolve_target_commitish()
     release = api.get_release_by_tag(tag)
     if release is None:
+        # Resolve lazily: an idempotent re-run that only reuses an existing Release
+        # must not require target_commitish to be present.
+        target_commitish = resolve_target_commitish()
         release = api.create_release(tag, name, body, target_commitish)
         print(f"[cnb-publish] 已创建 CNB Release tag={tag} id={release.get('id')} target_commitish={target_commitish}")
     else:
