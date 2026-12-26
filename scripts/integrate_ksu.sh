@@ -133,17 +133,30 @@ PY
 
 echo "=== 5b. Ensure security/selinux/{flask.h,av_permissions.h} are generated before modules when CONFIG_KSU is set ==="
 python3 - "${COMMON_DIR}/Makefile" <<'PY'
-import sys
+import re, sys
 
 path = sys.argv[1]
 txt = open(path, "r", encoding="utf-8").read()
 marker = "ksu_selinux_headers:"
 if marker not in txt:
-    anchor = "ifdef CONFIG_HEADERS_INSTALL\nprepare: headers\nendif"
-    if anchor not in txt:
-        raise SystemExit("ERROR: Expected CONFIG_HEADERS_INSTALL block not found in common/Makefile")
+    # Match the single non-nested `ifdef CONFIG_HEADERS_INSTALL ... endif` block
+    # containing `prepare: headers` (supports both Linux 6.18.67 and Linux 6.18.70+
+    # where `scripts: scripts_unifdef` sits inside the same block).
+    block_re = re.compile(
+        r"(?m)^ifdef CONFIG_HEADERS_INSTALL[ \t]*\n"
+        r"(?:(?!^[ \t]*(?:ifdef|ifndef|ifeq|ifneq|endif)\b)[^\n]*\n)*?"
+        r"^prepare: headers[ \t]*\n"
+        r"(?:(?!^[ \t]*(?:ifdef|ifndef|ifeq|ifneq|endif)\b)[^\n]*\n)*?"
+        r"^endif[ \t]*$"
+    )
+    matches = list(block_re.finditer(txt))
+    if len(matches) != 1:
+        raise SystemExit(
+            f"ERROR: Expected 1 CONFIG_HEADERS_INSTALL/prepare: headers block in common/Makefile, found {len(matches)}"
+        )
+    m = matches[0]
     addition = (
-        anchor
+        m.group(0)
         + "\n\n"
         + "ifdef CONFIG_KSU\n"
         + "PHONY += ksu_selinux_headers\n"
@@ -153,7 +166,7 @@ if marker not in txt:
         + "prepare: ksu_selinux_headers\n"
         + "endif"
     )
-    txt = txt.replace(anchor, addition, 1)
+    txt = txt[: m.start()] + addition + txt[m.end() :]
     open(path, "w", encoding="utf-8").write(txt)
 PY
 

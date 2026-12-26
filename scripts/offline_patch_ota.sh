@@ -169,6 +169,28 @@ for tool in "${AVBROOT_BIN}" "${AFSR_BIN}" "${KSUD_BIN}" python3 lz4 zstd tar; d
   fi
 done
 
+# Enforce avbroot >= 3.41.0 for Android 17 QPR2 payload.bin compatibility
+# (SuperBlockDevice protobuf field, 8 MiB chunk size, and zstd VAB CoW).
+MIN_AVBROOT_VERSION="3.41.0"
+AVBROOT_VER_OUT="$("${AVBROOT_BIN}" --version 2>&1 || true)"
+python3 - "${AVBROOT_VER_OUT}" "${MIN_AVBROOT_VERSION}" <<'PY'
+import re, sys
+
+raw, min_ver = sys.argv[1].strip(), sys.argv[2].strip()
+m = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", raw)
+if not m:
+    raise SystemExit(
+        f"ERROR: Could not parse avbroot version from {raw!r} (require >= {min_ver} for Android 17 QPR2 OTAs)."
+    )
+cur = tuple(int(x) for x in m.groups())
+req = tuple(int(x) for x in min_ver.split("."))
+if cur < req:
+    raise SystemExit(
+        f"ERROR: avbroot {cur[0]}.{cur[1]}.{cur[2]} is below minimum {min_ver}! "
+        "Android 17 QPR2 OTAs require avbroot >= 3.41.0 (SuperBlockDevice protobuf, 8 MiB chunks, zstd VAB CoW)."
+    )
+PY
+
 if [[ "${UNSAFE_SKIP_OFFICIAL_VERIFY}" -eq 0 ]]; then
   for f in "${OFFICIAL_OTA_CERT}" "${OFFICIAL_AVB_PKMD}"; do
     if [[ ! -f "${f}" ]]; then

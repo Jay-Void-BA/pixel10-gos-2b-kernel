@@ -349,6 +349,7 @@ def parse_ota_payload_manifest(ota_zip_path: str | Path) -> dict:
     old_info_partitions: set[str] = set()
     op_counts: dict[str, int] = {}
     groups: dict[str, tuple[int, list[str]]] = {}
+    block_devices: dict[str, int] = {}
 
     for fno, wt, val in _pb_fields(manifest_bytes):
         if fno == 14 and wt == 0:
@@ -398,6 +399,23 @@ def parse_ota_payload_manifest(ota_zip_path: str | Path) -> dict:
                             gparts.append(sval.decode("utf-8", "replace"))
                     if gname:
                         groups[gname] = (gsize, gparts)
+                elif gf == 9 and gwt == 2:
+                    bname = None
+                    bsize = None
+                    for sf, swt, sval in _pb_fields(gval):
+                        if sf == 1 and swt == 2:
+                            bname = sval.decode("utf-8", "replace")
+                        elif sf == 2 and swt == 0:
+                            bsize = int(sval)
+                    if not bname or bsize is None:
+                        raise RuntimeError(
+                            f"Incomplete SuperBlockDevice entry in {path}: name={bname!r}, size={bsize!r}"
+                        )
+                    if bname in block_devices:
+                        raise RuntimeError(
+                            f"Duplicate SuperBlockDevice entry in {path}: {bname!r}"
+                        )
+                    block_devices[bname] = bsize
 
     if not partitions:
         raise RuntimeError(f"No partitions parsed from payload.bin in {path}")
@@ -408,6 +426,7 @@ def parse_ota_payload_manifest(ota_zip_path: str | Path) -> dict:
         "old_info_partitions": old_info_partitions,
         "op_counts": op_counts,
         "groups": groups,
+        "block_devices": block_devices,
     }
 
 
@@ -503,6 +522,15 @@ def audit_payload_manifest_pair(
         raise RuntimeError(
             f"ERROR: {label} dynamic partition group definition drifted! "
             f"signed={signed_groups} != official={orig_groups}"
+        )
+
+    # Assert Android 17 QPR2 SuperBlockDevice (DynamicPartitionMetadata.block_devices) parity
+    orig_bdevs = orig_m.get("block_devices", {})
+    signed_bdevs = signed_m.get("block_devices", {})
+    if signed_bdevs != orig_bdevs:
+        raise RuntimeError(
+            f"ERROR: {label} SuperBlockDevice block_devices definition drifted! "
+            f"signed={signed_bdevs} != official={orig_bdevs}"
         )
 
     # Verify super dynamic partition group capacity (members + estimated VAB COW)

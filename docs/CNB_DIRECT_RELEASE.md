@@ -25,7 +25,7 @@
 
 ## 2. 从 CNB 下载
 
-1. 打开 CNB 仓库页面 →「发布 / Release」→ 选择标签 `cnb-phase1-<kernel_release>-<kernel_pixel_sha8>`。
+1. 打开 CNB 仓库页面 →「发布 / Release」→ 选择标签 `cnb-phase1-<kernel_pixel_tag>-ksu<ksu_version>-<kernel_pixel_sha8>-<signing_cert_sha8>`（按每次 Kleaf 构建的临时 RSA-4096 证书哈希隔离，彻底避免同内核重跑或升级 KernelSU 时不同 `RANDSTRUCT` 种子/签名密钥混拼）。
 2. 下载全部 **11 个附件**到一个本地目录（例如 `./ci`）。务必 11 个齐全。
 3. 校验完整性：
 
@@ -42,7 +42,7 @@ sha256sum -c SHA256SUMS.txt
 
 ```bash
 REPO="sladjkhfjklashfas/pixel10-gos-2b-kernel"
-TAG="cnb-phase1-<kernel_release>-<kernel_pixel_sha8>"   # 以 Release 页面实际标签为准
+TAG="cnb-phase1-<kernel_pixel_tag>-ksu<ksu_version>-<kernel_pixel_sha8>-<signing_cert_sha8>"   # 以 Release 页面实际标签为准
 export CNB_TOKEN=...                                    # 仅经环境变量，绝不写到命令行参数
 mkdir -p ci && cd ci
 for f in Image.lz4 dtb.img dtbo.img kernelsu.ko ksuinit-aarch64 \

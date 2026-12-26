@@ -37,10 +37,12 @@ jobs:
           persist-credentials: false
 
       - name: Push branches and tags to CNB
+        shell: bash
         env:
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
           CNB_REMOTE: https://cnb.cool/sladjkhfjklashfas/pixel10-gos-2b-kernel.git
         run: |
+          # shellcheck shell=bash
           set -euo pipefail
 
           if [ -z "${CNB_TOKEN:-}" ]; then
@@ -51,22 +53,50 @@ jobs:
           fi
 
           # 临时 askpass：文件里只有脚本，Token 从环境变量读取，不落到磁盘。
+          # 用带引号的 heredoc 写入字面量脚本，Token 只经环境变量读取，不落盘。
           askpass="$(mktemp "${RUNNER_TEMP:-/tmp}/cnb-askpass.XXXXXX")"
           chmod 700 "$askpass"
           trap 'rm -f "$askpass"' EXIT
-          {
-            printf '%s\n' '#!/bin/sh'
-            printf '%s\n' 'case "$1" in'
-            printf '%s\n' '  *Username*) printf "%s\n" "cnb" ;;'
-            printf '%s\n' '  *Password*) printf "%s\n" "$CNB_TOKEN" ;;'
-            printf '%s\n' 'esac'
-          } >"$askpass"
+          cat >"$askpass" <<'ASKPASS'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf "%s\n" "cnb" ;;
+            *Password*) printf "%s\n" "$CNB_TOKEN" ;;
+          esac
+          ASKPASS
           chmod 700 "$askpass"
           export GIT_ASKPASS="$askpass"
           export GIT_TERMINAL_PROMPT=0
 
           git remote remove cnb 2>/dev/null || true
           git remote add cnb "$CNB_REMOTE"
+
+          # 与 cnb-first-dispatch.yml 并发强推同一分支时，CNB 会间歇性返回
+          # "cannot lock ref (incorrect old value provided)"。这里做有限次重试：
+          # 最多 4 次尝试，每次 `timeout 180s` 兜底，失败后退避 3s / 6s / 12s。
+          # 只重试传输/锁冲突这类瞬时失败，不改变 `--force -o ci.skip` 的语义。
+          push_with_retry() {
+            local label="$1"
+            shift
+            local attempt=1
+            local delays=(3 6 12)
+
+            while true; do
+              if timeout 180s git push --force -o ci.skip cnb "$@"; then
+                echo "CNB 推送完成：${label}（第 ${attempt} 次尝试）"
+                return 0
+              fi
+
+              if [ "${attempt}" -ge 4 ]; then
+                echo "CNB 推送失败：${label}，已重试 4 次仍不成功" >&2
+                return 1
+              fi
+
+              echo "CNB 推送失败：${label}，${delays[$((attempt - 1))]}s 后进行第 $((attempt + 1)) 次尝试"
+              sleep "${delays[$((attempt - 1))]}"
+              attempt=$((attempt + 1))
+            done
+          }
 
           # 只推送 refs/heads/* 与 refs/tags/*；不触碰 Release、notes 等其他 ref。
           # checkout 的 fetch-depth: 0 已把全部远端分支放入 refs/remotes/origin/*。
@@ -79,13 +109,13 @@ jobs:
           if [ "${#refspecs[@]}" -gt 0 ]; then
             # CNB 是只读镜像：允许强推覆盖历史；-o ci.skip 是硬性要求，
             # 镜像推送绝不能在 CNB 触发流水线。
-            git push --force -o ci.skip cnb "${refspecs[@]}"
+            push_with_retry "branches" "${refspecs[@]}"
           else
             echo "没有可同步的分支"
           fi
 
           if [ -n "$(git for-each-ref --count=1 --format='%(refname)' refs/tags)" ]; then
-            git push --force -o ci.skip cnb 'refs/tags/*:refs/tags/*'
+            push_with_retry "tags" 'refs/tags/*:refs/tags/*'
           else
             echo "没有可同步的 Tags"
           fi

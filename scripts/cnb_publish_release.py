@@ -16,10 +16,13 @@ Security invariants (enforced before ANY network call):
   * The CNB token travels only in the HTTP `Authorization` header sourced from
     the environment; never in argv, a temp file, a log line or the presigned PUT.
 
-Idempotency: the release tag is derived deterministically from BUILD_INFO.txt
-(`cnb-phase1-<kernel_release>-<kernel_pixel_sha8>`). Repeated runs reuse the same
-CNB Release and skip already-uploaded assets whose name+size (+hash if exposed)
-match. The tag namespace `cnb-phase1-*` never collides with the GitHub SLSA
+Idempotency & anti-split-brain: the release tag is derived deterministically from
+BUILD_INFO.txt (`cnb-phase1-<kernel_pixel_tag>-ksu<ksu_version>-<kp_sha8>-<cert_sha8>`).
+Because every Kleaf build generates a unique ephemeral RSA-4096 module-signing
+certificate (`signing_cert_sha256`) and random `RANDSTRUCT` seed, distinct builds
+never collide on the same CNB Release tag (eliminating mixed-key/mixed-seed
+split-brain Releases), while retrying the exact same artifacts directory remains
+idempotent. The tag namespace `cnb-phase1-*` never collides with the GitHub SLSA
 authority (`build-muzel-ksu.yml`, `release_tag`).
 
 Exit codes: 0 success/skip, non-zero on any gate or upload failure (fail-closed).
@@ -53,6 +56,8 @@ WHITELIST = (
 PRIVATE_KEY_SUFFIXES = (".pem", ".key", ".pk8", ".p12", ".jks", ".keystore")
 TAG_SAFE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+KP_TAG_RE = re.compile(r"^[0-9]{10}$")
+KSU_VER_RE = re.compile(r"^[0-9]+$")
 # target_commitish: a 40-hex commit or a branch name. Reject leading '-', '..'
 # traversal and any shell/JSON-unsafe char (defense in depth; value goes in a JSON
 # body only, never argv/log).
@@ -84,19 +89,27 @@ def parse_build_info(path: str) -> dict:
 
 
 def derive_tag(build_info: dict) -> str:
-    """Derive a strict, injection-safe, deterministic tag. Reject (never silently rewrite)."""
+    """Derive a strict, injection-safe, per-build deterministic tag. Reject (never silently rewrite)."""
     release = build_info.get("kernel_release", "").strip()
-    kp_sha = build_info.get("kernel_pixel_sha", "").strip()
+    kp_tag = build_info.get("kernel_pixel_tag", "").strip()
+    kp_sha = build_info.get("kernel_pixel_sha", "").strip().lower()
+    ksu_ver = build_info.get("ksu_version", "").strip()
+    cert_sha = build_info.get("signing_cert_sha256", "").strip().lower()
     if not release:
         fail("BUILD_INFO.txt 缺少 kernel_release，无法派生 Release tag")
     if ".." in release or not TAG_SAFE_RE.match(release) or len(release) > 60:
         fail(f"kernel_release 非法（含危险字符或过长），拒绝派生 tag：{release!r}")
+    if not KP_TAG_RE.match(kp_tag):
+        fail(f"BUILD_INFO.txt kernel_pixel_tag 非法（需 10 位数字）：{kp_tag!r}")
     if not re.match(r"^[0-9a-f]{40}$", kp_sha):
         fail(f"BUILD_INFO.txt kernel_pixel_sha 非法（需 40 位十六进制）：{kp_sha!r}")
-    sha8 = kp_sha[:8]
-    if not re.match(r"^[0-9a-f]{8}$", sha8):
-        fail(f"kernel_pixel_sha 前 8 位非法：{sha8!r}")
-    tag = f"cnb-phase1-{release}-{sha8}"
+    if not KSU_VER_RE.match(ksu_ver) or int(ksu_ver) < 30000:
+        fail(f"BUILD_INFO.txt ksu_version 非法（需 >= 30000 的十进制整数）：{ksu_ver!r}")
+    if not SHA256_RE.match(cert_sha):
+        fail(f"BUILD_INFO.txt signing_cert_sha256 非法（需 64 位十六进制）：{cert_sha!r}")
+    kp_sha8 = kp_sha[:8]
+    cert_sha8 = cert_sha[:8]
+    tag = f"cnb-phase1-{kp_tag}-ksu{ksu_ver}-{kp_sha8}-{cert_sha8}"
     if len(tag) > 100 or not TAG_SAFE_RE.match(tag):
         fail(f"派生 tag 非法：{tag!r}")
     return tag
@@ -205,6 +218,23 @@ def verify_artifacts(directory: str) -> list:
             if declared[name] != digest:
                 fail(f"{name} 实际 SHA-256 与 SHA256SUMS.txt 不符（篡改或损坏）")
         result.append((name, size, digest))
+
+    # Cross-check BUILD_INFO.txt cryptographic build anchors against actual staged files
+    # so mixed-build / split-brain artifacts fail closed before any network call.
+    digest_by_name = {name: digest for name, _size, digest in result}
+    build_info = parse_build_info(os.path.join(directory, "BUILD_INFO.txt"))
+    bi_cert_sha = build_info.get("signing_cert_sha256", "").strip().lower()
+    if not SHA256_RE.match(bi_cert_sha):
+        fail(f"BUILD_INFO.txt 缺少合法的 signing_cert_sha256（需 64 位十六进制）：{bi_cert_sha!r}")
+    if bi_cert_sha != digest_by_name["signing_key.x509"]:
+        fail("BUILD_INFO.txt signing_cert_sha256 与 signing_key.x509 实际摘要不一致（拒绝混拼产物）")
+    if "ci_image_lz4_sha256" in build_info:
+        bi_img_sha = build_info.get("ci_image_lz4_sha256", "").strip().lower()
+        if not SHA256_RE.match(bi_img_sha):
+            fail(f"BUILD_INFO.txt ci_image_lz4_sha256 非法：{bi_img_sha!r}")
+        if bi_img_sha != digest_by_name["Image.lz4"]:
+            fail("BUILD_INFO.txt ci_image_lz4_sha256 与 Image.lz4 实际摘要不一致（拒绝混拼产物）")
+
     return result
 
 
