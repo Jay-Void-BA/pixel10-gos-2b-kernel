@@ -364,6 +364,220 @@ class TestResolveUpstream(unittest.TestCase):
         self.assertFalse(resolve_upstream.is_valid_ksu_version("٣٢٧٦٧"))
         self.assertFalse(resolve_upstream.is_valid_ksu_version("29999"))
 
+    def test_kernel_pixel_tag_regex_and_kernel_tag_re_non_truncation(self):
+        # OS/manifest version regex remains strictly 10 digits
+        self.assertIsNotNone(resolve_upstream.TAG_RE.fullmatch("2026122600"))
+        self.assertIsNone(resolve_upstream.TAG_RE.fullmatch("2026122600-muzel"))
+
+        # kernel_pixel tag regex strictly accepts <10 digits> or <10 digits>-muzel only
+        self.assertIsNotNone(resolve_upstream.KERNEL_PIXEL_TAG_RE.fullmatch("2026121600"))
+        self.assertIsNotNone(resolve_upstream.KERNEL_PIXEL_TAG_RE.fullmatch("2026122600-muzel"))
+        for bad in (
+            "2026122600-spacecraft",
+            "2026122600-muzel2",
+            "2026122600-muzel-extra",
+            "202612260-muzel",
+            "2026122600-",
+            "2026122600-MUZEL",
+            "2026122600-muzel\n",
+        ):
+            self.assertIsNone(
+                resolve_upstream.KERNEL_PIXEL_TAG_RE.fullmatch(bad),
+                f"Expected KERNEL_PIXEL_TAG_RE to reject {bad!r}",
+            )
+
+        # KERNEL_TAG_RE must NOT truncate `-muzel` at `-` and must reject `-spacecraft` / extra suffixes
+        m_muzel = resolve_upstream.KERNEL_TAG_RE.search("foo=1\nkernel_pixel_tag=2026122600-muzel\nbar=2\n")
+        self.assertIsNotNone(m_muzel)
+        self.assertEqual(m_muzel.group(1), "2026122600-muzel")
+
+        m_legacy = resolve_upstream.KERNEL_TAG_RE.search("kernel_pixel_tag=2026121600\n")
+        self.assertIsNotNone(m_legacy)
+        self.assertEqual(m_legacy.group(1), "2026121600")
+
+        for bad_line in (
+            "kernel_pixel_tag=2026122600-spacecraft\n",
+            "kernel_pixel_tag=2026122600-muzel-extra\n",
+            "kernel_pixel_tag=2026122600-muzel2\n",
+            "kernel_pixel_tag=2026122600_bad\n",
+        ):
+            self.assertIsNone(
+                resolve_upstream.KERNEL_TAG_RE.search(bad_line),
+                f"Expected KERNEL_TAG_RE to reject {bad_line!r}",
+            )
+
+    def test_resolve_kernel_pixel_tag_prefers_muzel_falls_back_to_legacy_and_ignores_spacecraft(self):
+        sha_muzel = "1" * 40
+        sha_legacy = "2" * 40
+        sha_spacecraft = "3" * 40
+        probed: list[str] = []
+
+        def fake_deref_both(repo, tag, allow_404=False):
+            probed.append(tag)
+            return {"2026122600-muzel": sha_muzel, "2026122600": sha_legacy}.get(tag)
+
+        with mock.patch.object(resolve_upstream, "deref_tag_sha", side_effect=fake_deref_both):
+            self.assertEqual(resolve_upstream.resolve_kernel_pixel_tag("2026122600"), ("2026122600-muzel", sha_muzel))
+        self.assertEqual(probed, ["2026122600-muzel"])
+
+        probed.clear()
+
+        def fake_deref_legacy(repo, tag, allow_404=False):
+            probed.append(tag)
+            return {"2026121600": sha_legacy}.get(tag)
+
+        with mock.patch.object(resolve_upstream, "deref_tag_sha", side_effect=fake_deref_legacy):
+            self.assertEqual(resolve_upstream.resolve_kernel_pixel_tag("2026121600"), ("2026121600", sha_legacy))
+        self.assertEqual(probed, ["2026121600-muzel", "2026121600"])
+
+        # Realistic git ls-remote glob output containing ONLY `-spacecraft` must NEVER match bare or `-muzel`
+        def fake_ls_remote(repo_url, pattern, *, timeout=60):
+            if pattern == "refs/tags/2026122600-muzel*":
+                return ""
+            if pattern == "refs/tags/2026122600*":
+                return (
+                    f"{'9' * 40}\trefs/tags/2026122600-spacecraft\n"
+                    f"{sha_spacecraft}\trefs/tags/2026122600-spacecraft^{{}}\n"
+                )
+            return ""
+
+        with mock.patch.object(resolve_upstream, "git_ls_remote_tags", side_effect=fake_ls_remote):
+            self.assertIsNone(resolve_upstream.resolve_kernel_pixel_tag("2026122600"))
+
+        with self.assertRaises(ValueError):
+            resolve_upstream.resolve_kernel_pixel_tag("2026122600-muzel")
+
+    def test_main_auto_and_manual_2026122600_muzel_and_rejects_spacecraft(self):
+        kp_sha = "a" * 40
+        laguna_rev = "b" * 40
+        scripts_sha8 = resolve_upstream.compute_scripts_sha8(str(REPO_ROOT / "scripts"))
+        expected_release_tag = f"muzel-2026122600-ksu-{resolve_upstream.DEFAULT_KSU_VERSION}-{scripts_sha8}"
+        self.assertIsNotNone(resolve_upstream.RELEASE_TAG_RE.fullmatch(expected_release_tag))
+
+        def run_main(input_tag: str) -> dict[str, str]:
+            manifest_tags_seen: list[str] = []
+
+            def fake_manifest_rev(tag, allow_404=False):
+                manifest_tags_seen.append(tag)
+                return laguna_rev if tag == "2026122600" else None
+
+            def fake_deref(repo, tag, allow_404=False):
+                return kp_sha if tag == "2026122600-muzel" else None
+
+            with tempfile.TemporaryDirectory() as tmp:
+                out_file = Path(tmp, "gh_out.txt")
+                env = {
+                    "INPUT_KERNEL_TAG": input_tag,
+                    "INPUT_KERNEL_SHA": "",
+                    "INPUT_KSU_SHA": resolve_upstream.DEFAULT_KSU_SHA,
+                    "INPUT_KSU_VERSION": resolve_upstream.DEFAULT_KSU_VERSION,
+                    "INPUT_FORCE_BUILD": "false",
+                    "GITHUB_REPOSITORY": "o/r",
+                    "SCRIPTS_DIR": str(REPO_ROOT / "scripts"),
+                    "GITHUB_OUTPUT": str(out_file),
+                }
+                with (
+                    mock.patch.dict(os.environ, env, clear=False),
+                    mock.patch.object(resolve_upstream, "fetch_frankel_stable", return_value="2026122600"),
+                    mock.patch.object(resolve_upstream, "fetch_manifest_laguna_rev", side_effect=fake_manifest_rev),
+                    mock.patch.object(resolve_upstream, "deref_tag_sha", side_effect=fake_deref),
+                    mock.patch.object(resolve_upstream, "release_exists", return_value=False),
+                    mock.patch.object(resolve_upstream, "fetch_latest_ksu_release", return_value="v3.3.2"),
+                ):
+                    rc = resolve_upstream.main()
+                    self.assertEqual(rc, 0)
+                parsed = dict(
+                    line.split("=", 1)
+                    for line in out_file.read_text(encoding="utf-8").splitlines()
+                    if "=" in line
+                )
+                parsed["_manifest_tags_seen"] = ",".join(manifest_tags_seen)
+                return parsed
+
+        # 1. Auto mode
+        out_auto = run_main("")
+        self.assertEqual(out_auto["frankel_stable"], "2026122600")
+        self.assertEqual(out_auto["kernel_pixel_tag"], "2026122600-muzel")
+        self.assertEqual(out_auto["kernel_pixel_sha"], kp_sha)
+        self.assertEqual(out_auto["prebuilt_kernel_rev"], laguna_rev)
+        self.assertEqual(out_auto["release_tag"], expected_release_tag)
+        self.assertEqual(out_auto["kernel_source_mode"], "exact")
+        self.assertEqual(out_auto["_manifest_tags_seen"], "2026122600")
+
+        # 2. Manual mode with explicit `-muzel` tag: must strip `-muzel` for frankel_stable & platform_manifest
+        out_man_muzel = run_main("2026122600-muzel")
+        self.assertEqual(out_man_muzel["frankel_stable"], "2026122600")
+        self.assertEqual(out_man_muzel["kernel_pixel_tag"], "2026122600-muzel")
+        self.assertEqual(out_man_muzel["kernel_pixel_sha"], kp_sha)
+        self.assertEqual(out_man_muzel["prebuilt_kernel_rev"], laguna_rev)
+        self.assertEqual(out_man_muzel["release_tag"], expected_release_tag)
+        self.assertEqual(out_man_muzel["kernel_source_mode"], "manual")
+        self.assertEqual(out_man_muzel["_manifest_tags_seen"], "2026122600")
+
+        # 3. Manual mode with bare 10-digit tag resolves to `2026122600-muzel` seamlessly
+        out_man_bare = run_main("2026122600")
+        self.assertEqual(out_man_bare["frankel_stable"], "2026122600")
+        self.assertEqual(out_man_bare["kernel_pixel_tag"], "2026122600-muzel")
+        self.assertEqual(out_man_bare["prebuilt_kernel_rev"], laguna_rev)
+        self.assertEqual(out_man_bare["release_tag"], expected_release_tag)
+        self.assertEqual(out_man_bare["kernel_source_mode"], "manual")
+
+        # 4. Manual mode rejects `-spacecraft` fail-closed
+        with self.assertRaises(SystemExit) as ctx:
+            run_main("2026122600-spacecraft")
+        self.assertIn("Invalid kernel_pixel_tag", str(ctx.exception))
+
+    def test_userland_only_walkback_matches_prior_muzel_suffixed_tag(self):
+        rev_qpr2 = "e" * 40
+        kp_sha_qpr2 = "f" * 40
+
+        def fake_deref(repo, tag, allow_404=False):
+            return kp_sha_qpr2 if tag == "2026122600-muzel" else None
+
+        def fake_manifest_rev(tag, allow_404=False):
+            return {"2026122600": rev_qpr2}.get(tag)
+
+        with (
+            mock.patch.object(resolve_upstream, "deref_tag_sha", side_effect=fake_deref),
+            mock.patch.object(resolve_upstream, "list_prior_manifest_tags", return_value=["2026122600"]),
+            mock.patch.object(resolve_upstream, "fetch_manifest_laguna_rev", side_effect=fake_manifest_rev),
+        ):
+            ktag, ksha, mode = resolve_upstream.resolve_kernel_via_manifest("2026122800", rev_qpr2)
+        self.assertEqual(ktag, "2026122600-muzel")
+        self.assertEqual(ksha, kp_sha_qpr2)
+        self.assertEqual(mode, "manifest-matched")
+
+    def test_find_reusable_release_matches_muzel_suffixed_tag_and_rejects_spacecraft(self):
+        import json
+
+        rev = "a" * 40
+        kp_sha = "b" * 40
+        ksu_sha = resolve_upstream.DEFAULT_KSU_SHA
+        tag = "muzel-2026122600-ksu-32767-12345678"
+        assets_11 = [{"name": n, "state": "uploaded", "size": 1024} for n in sorted(resolve_upstream.REQUIRED_RELEASE_ASSETS)]
+
+        good_body = (
+            f"prebuilt_kernel_rev={rev}\nkernel_pixel_tag=2026122600-muzel\n"
+            f"kernel_pixel_sha={kp_sha}\nksu_sha={ksu_sha}\nksu_version=32767\n"
+        )
+        good_rel = [{"draft": False, "prerelease": False, "tag_name": tag, "assets": assets_11, "body": good_body}]
+        with mock.patch.object(resolve_upstream, "http_get", return_value=(200, json.dumps(good_rel))):
+            found = resolve_upstream.find_reusable_release("o/r", rev, ksu_sha, "32767", "12345678")
+        self.assertIsNotNone(found)
+        self.assertEqual(found["release_tag"], tag)
+        self.assertEqual(found["kernel_pixel_tag"], "2026122600-muzel")
+        self.assertEqual(found["kernel_pixel_sha"], kp_sha)
+
+        # Must reject `-spacecraft` and mismatched version `-muzel` tags
+        for bad_kp_tag in ("2026122600-spacecraft", "2026121600-muzel", "2026122600-muzel-extra"):
+            bad_body = good_body.replace("2026122600-muzel", bad_kp_tag)
+            bad_rel = [{"draft": False, "prerelease": False, "tag_name": tag, "assets": assets_11, "body": bad_body}]
+            with mock.patch.object(resolve_upstream, "http_get", return_value=(200, json.dumps(bad_rel))):
+                self.assertIsNone(
+                    resolve_upstream.find_reusable_release("o/r", rev, ksu_sha, "32767", "12345678"),
+                    f"Expected None for kernel_pixel_tag={bad_kp_tag!r}",
+                )
+
 
 class TestPatchKsuMte(unittest.TestCase):
     def test_catches_both_untagged_addr_and_untagged_addr_remote(self):
@@ -1785,6 +1999,50 @@ class TestCnb16CoreToolchainAndPublish(unittest.TestCase):
         self.assertNotIn("subprocess", txt)
         self.assertNotIn("os.system", txt)
 
+    def test_cnb_x86_validates_frankel_stable_and_muzel_kernel_pixel_tag(self):
+        import re
+
+        x86 = self._x86_scripts()
+        self.assertEqual(len(x86), 3)
+        self.assertEqual(len(set(x86)), 1, "3 x86 stage scripts drifted")
+        script = x86[0]
+
+        m_fs = re.search(r'case "\$FRANKEL_STABLE" in.*?esac', script, re.S)
+        m_kt = re.search(r'case "\$KERNEL_PIXEL_TAG" in.*?esac', script, re.S)
+        self.assertIsNotNone(m_fs, "missing FRANKEL_STABLE validation case in .cnb.yml x86 stage")
+        self.assertIsNotNone(m_kt, "missing KERNEL_PIXEL_TAG validation case in .cnb.yml x86 stage")
+
+        for val, want_ok in (
+            ("2026122600", True),
+            ("2026121600", True),
+            ("2026122600-muzel", False),
+            ("2026122600-spacecraft", False),
+            ("202612260", False),
+            ("", False),
+        ):
+            res = subprocess.run(
+                ["sh", "-c", f'FRANKEL_STABLE="$1"\n{m_fs.group(0)}', "_", val],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode == 0, want_ok, f"FRANKEL_STABLE={val!r}: {res.stderr}")
+
+        for val, want_ok in (
+            ("2026121600", True),
+            ("2026122600-muzel", True),
+            ("2026122600-spacecraft", False),
+            ("2026122600-muzel2", False),
+            ("2026122600-muzel-extra", False),
+            ("202612260-muzel", False),
+            ("", False),
+        ):
+            res = subprocess.run(
+                ["sh", "-c", f'KERNEL_PIXEL_TAG="$1"\n{m_kt.group(0)}', "_", val],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode == 0, want_ok, f"KERNEL_PIXEL_TAG={val!r}: {res.stderr}")
+
 
 class TestCnbPublishReleaseBehavior(unittest.TestCase):
     """Black-box tests for scripts/cnb_publish_release.py pre-upload gates (dry-run, no network)."""
@@ -1919,13 +2177,19 @@ class TestCnbPublishReleaseBehavior(unittest.TestCase):
         }
         t_base = cnb_publish_release.derive_tag(base)
         self.assertEqual(t_base, "cnb-phase1-2026121600-ksu32767-aaaaaaaa-11111111")
+        # Android 17 QPR2+ `-muzel` suffixed kernel_pixel_tag must be accepted cleanly
+        t_muzel = cnb_publish_release.derive_tag({**base, "kernel_pixel_tag": "2026122600-muzel"})
+        self.assertEqual(t_muzel, "cnb-phase1-2026122600-muzel-ksu32767-aaaaaaaa-11111111")
         # Different KSU version on same kernel -> distinct tag
         self.assertNotEqual(t_base, cnb_publish_release.derive_tag({**base, "ksu_version": "32777"}))
         # Different ephemeral signing cert (fresh RANDSTRUCT build) -> distinct tag
         self.assertNotEqual(t_base, cnb_publish_release.derive_tag({**base, "signing_cert_sha256": "2" * 64}))
-        # Missing/malformed fields must fail closed
+        # Missing/malformed/non-muzel-family fields must fail closed
         for bad_override in (
             {"kernel_pixel_tag": "unknown"},
+            {"kernel_pixel_tag": "2026122600-spacecraft"},
+            {"kernel_pixel_tag": "2026122600-muzel-extra"},
+            {"kernel_pixel_tag": "2026122600-muzel2"},
             {"ksu_version": "29999"},
             {"ksu_version": "32767a"},
             {"signing_cert_sha256": ""},
@@ -1933,6 +2197,20 @@ class TestCnbPublishReleaseBehavior(unittest.TestCase):
         ):
             with self.assertRaises(SystemExit):
                 cnb_publish_release.derive_tag({**base, **bad_override})
+
+    def test_dry_run_accepts_muzel_suffixed_kernel_pixel_tag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            muzel_bi = (
+                b"kernel_release=6.18.70-android17-6-g111111111111-dirty-muzel-4k\n"
+                b"kernel_pixel_tag=2026122600-muzel\n"
+                b"kernel_pixel_sha=" + b"a" * 40 + b"\nksu_version=32767\n"
+                + f"signing_cert_sha256={self.DEFAULT_CERT_SHA}\nci_image_lz4_sha256={self.DEFAULT_IMG_SHA}\n".encode("ascii")
+            )
+            self._fixture(Path(tmp), build_info=muzel_bi)
+            res = self._run(tmp)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            expected_tag = f"cnb-phase1-2026122600-muzel-ksu32767-aaaaaaaa-{self.DEFAULT_CERT_SHA[:8]}"
+            self.assertIn(expected_tag, res.stdout)
 
     def test_rejects_mismatched_signing_cert_or_image_sha_in_build_info(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2202,10 +2480,16 @@ class TestLinux61870AndPhase2Qpr2Hardening(unittest.TestCase):
             self.assertIn("scripts: scripts_unifdef\nendif\n\nifdef CONFIG_KSU\n", out)
             self.assertIn("prepare: ksu_selinux_headers\n", out)
 
-        # 3. Fail closed on nested conditional or missing prepare: headers
+        # 3. Fail closed on 0 matches (missing block / nested conditional / missing prepare: headers)
+        #    or 2 matches (ambiguous duplicate CONFIG_HEADERS_INSTALL blocks)
         for bad_mk in (
+            "all:\n\t@true\n",
             "ifdef CONFIG_HEADERS_INSTALL\nifdef FOO\nprepare: headers\nendif\nendif\n",
             "ifdef CONFIG_HEADERS_INSTALL\nscripts: scripts_unifdef\nendif\n",
+            (
+                "ifdef CONFIG_HEADERS_INSTALL\nprepare: headers\nendif\n\n"
+                "ifdef CONFIG_HEADERS_INSTALL\nprepare: headers\nscripts: scripts_unifdef\nendif\n"
+            ),
         ):
             with tempfile.TemporaryDirectory() as tmp:
                 mk = Path(tmp, "Makefile")

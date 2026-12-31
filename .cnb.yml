@@ -697,8 +697,12 @@
             KSU_SHA="$(get_out ksu_sha)"
             KSU_VERSION="$(get_out ksu_version)"
 
-            case "$KERNEL_PIXEL_TAG" in
+            case "$FRANKEL_STABLE" in
               [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+              *) echo "ERROR: 非法 frankel_stable=$FRANKEL_STABLE" >&2; exit 1 ;;
+            esac
+            case "$KERNEL_PIXEL_TAG" in
+              [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]|[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-muzel) ;;
               *) echo "ERROR: 非法 kernel_pixel_tag=$KERNEL_PIXEL_TAG" >&2; exit 1 ;;
             esac
             for v in "$KERNEL_PIXEL_SHA" "$KSU_SHA"; do
@@ -1049,8 +1053,12 @@
             KSU_SHA="$(get_out ksu_sha)"
             KSU_VERSION="$(get_out ksu_version)"
 
-            case "$KERNEL_PIXEL_TAG" in
+            case "$FRANKEL_STABLE" in
               [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+              *) echo "ERROR: 非法 frankel_stable=$FRANKEL_STABLE" >&2; exit 1 ;;
+            esac
+            case "$KERNEL_PIXEL_TAG" in
+              [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]|[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-muzel) ;;
               *) echo "ERROR: 非法 kernel_pixel_tag=$KERNEL_PIXEL_TAG" >&2; exit 1 ;;
             esac
             for v in "$KERNEL_PIXEL_SHA" "$KSU_SHA"; do
@@ -1626,8 +1634,12 @@
             KSU_SHA="$(get_out ksu_sha)"
             KSU_VERSION="$(get_out ksu_version)"
 
-            case "$KERNEL_PIXEL_TAG" in
+            case "$FRANKEL_STABLE" in
               [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+              *) echo "ERROR: 非法 frankel_stable=$FRANKEL_STABLE" >&2; exit 1 ;;
+            esac
+            case "$KERNEL_PIXEL_TAG" in
+              [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]|[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-muzel) ;;
               *) echo "ERROR: 非法 kernel_pixel_tag=$KERNEL_PIXEL_TAG" >&2; exit 1 ;;
             esac
             for v in "$KERNEL_PIXEL_SHA" "$KSU_SHA"; do

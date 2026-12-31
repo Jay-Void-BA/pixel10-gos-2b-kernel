@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       kernel_pixel_tag:
-        description: "GrapheneOS/kernel_pixel tag (leave blank to auto-track frankel-stable)"
+        description: "GrapheneOS/kernel_pixel tag, e.g. 2026122600-muzel or 2026122600 (leave blank to auto-track frankel-stable)"
         required: false
         default: ""
         type: string

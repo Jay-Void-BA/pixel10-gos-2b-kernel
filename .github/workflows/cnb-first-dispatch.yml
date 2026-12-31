@@ -33,7 +33,7 @@ on:
           - lint-arm64
           - kernel-x86
       kernel_pixel_tag:
-        description: 'GrapheneOS/kernel_pixel tag（留空自动跟踪 frankel-stable，仅 kernel-x86 使用）'
+        description: 'GrapheneOS/kernel_pixel tag，如 2026122600-muzel 或 2026122600（留空自动跟踪 frankel-stable，仅 kernel-x86 使用）'
         required: false
         default: ''
         type: string

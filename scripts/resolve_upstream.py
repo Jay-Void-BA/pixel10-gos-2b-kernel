@@ -16,7 +16,7 @@ Design guarantees:
 - Keeps tiann/KernelSU pinned to an audited SHA (never blindly follows main HEAD),
   while reporting any newer official KernelSU GitHub Release in the summary.
 - Deduplicates builds via deterministic tag:
-    muzel-<kernel_pixel_tag>-ksu-<ksu_version>-<scripts_sha8>
+    muzel-<os_version>-ksu-<ksu_version>-<scripts_sha8>
   hashing ONLY an explicit allowlist of kernel-build-affecting scripts.
 """
 
@@ -55,6 +55,7 @@ BUILD_AFFECTING_SCRIPTS = (
 )
 
 TAG_RE = re.compile(r"^[0-9]{10}$")
+KERNEL_PIXEL_TAG_RE = re.compile(r"^[0-9]{10}(?:-muzel)?$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 KSU_VERSION_INPUT_RE = re.compile(r"^[0-9]+$")
 RELEASE_TAG_RE = re.compile(
@@ -81,9 +82,14 @@ def is_valid_ksu_version(value: str) -> bool:
     return bool(KSU_VERSION_INPUT_RE.fullmatch(value)) and int(value) >= 30000
 
 
+def format_release_tag(kernel_pixel_tag: str, ksu_version: str, scripts_sha8: str) -> str:
+    """Build canonical GitHub Release tag without `-muzel` stutter."""
+    return f"muzel-{kernel_pixel_tag.removesuffix('-muzel')}-ksu-{ksu_version}-{scripts_sha8}"
+
+
 PREBUILT_REV_RE = re.compile(r"(?:^|\b)prebuilt_kernel_rev=([0-9a-f]{40})\b", re.M)
 PREBUILT_MANUAL_RE = re.compile(r"(?:^|\b)prebuilt_kernel_rev=manual\b", re.M)
-KERNEL_TAG_RE = re.compile(r"(?:^|\b)kernel_pixel_tag=([0-9]{10})\b", re.M)
+KERNEL_TAG_RE = re.compile(r"(?:^|\b)kernel_pixel_tag=([0-9]{10}(?:-muzel)?)(?![A-Za-z0-9_-])", re.M)
 KERNEL_SHA_RE = re.compile(r"(?:^|\b)kernel_pixel_sha=([0-9a-f]{40})\b", re.M)
 KSU_SHA_RE = re.compile(r"(?:^|\b)ksu_sha=([0-9a-f]{40})\b", re.M)
 KSU_VER_RE = re.compile(r"(?:^|\b)ksu_version=([0-9]+)\b", re.M)
@@ -358,6 +364,24 @@ def deref_tag_sha(repo: str, tag: str, allow_404: bool = False) -> str | None:
     return sha
 
 
+def resolve_kernel_pixel_tag(os_ver: str) -> tuple[str, str] | None:
+    """Resolve a 10-digit GrapheneOS OS version to (kernel_pixel_tag, commit_sha).
+
+    Starting with 2026122600 (Android 17 QPR2), GrapheneOS splits kernel_pixel
+    tags by device family (`<ver>-muzel` for Pixel 10, `<ver>-spacecraft` for
+    other families). Always probe `<os_ver>-muzel` FIRST, then fall back to
+    legacy bare `<os_ver>` (<= 2026121600). Never accept `-spacecraft` or
+    arbitrary suffixes.
+    """
+    if not TAG_RE.fullmatch(os_ver):
+        raise ValueError(f"Expected 10-digit OS version, got {os_ver!r}")
+    for candidate in (f"{os_ver}-muzel", os_ver):
+        sha = deref_tag_sha("GrapheneOS/kernel_pixel", candidate, allow_404=True)
+        if sha:
+            return candidate, sha
+    return None
+
+
 def list_prior_manifest_tags(target_ver: str, limit: int = 10) -> list[str]:
     """Return up to `limit` 10-digit platform_manifest tags strictly older than target_ver."""
     year = int(target_ver[:4])
@@ -458,7 +482,7 @@ def find_reusable_release(
             continue
         m_kt = KERNEL_TAG_RE.search(body)
         m_ks = KERNEL_SHA_RE.search(body)
-        if m_kt and m_ks and m_kt.group(1) == m_tag.group("kernel_tag"):
+        if m_kt and m_ks and m_kt.group(1).removesuffix("-muzel") == m_tag.group("kernel_tag"):
             return {
                 "release_tag": rel_tag,
                 "kernel_pixel_tag": m_kt.group(1),
@@ -473,16 +497,17 @@ def resolve_kernel_via_manifest(
 ) -> tuple[str, str, str]:
     """Resolve exact GrapheneOS/kernel_pixel (tag, sha, source_mode) with zero Alpha drift.
 
-    1. Direct exact tag lookup: GrapheneOS/kernel_pixel@<frankel_stable>.
+    1. Direct exact tag lookup via resolve_kernel_pixel_tag(<frankel_stable>)
+       (probing `<frankel_stable>-muzel` first, then legacy `<frankel_stable>`).
     2. If missing (e.g. userland-only hotfix), walk back up to 10 prior
        platform_manifest tags while device_google_laguna-kernels_6.18 revision
-       is BIT-FOR-BIT EQUAL to prebuilt_kernel_rev until an exact kernel_pixel
-       tag is found.
+       is BIT-FOR-BIT EQUAL to prebuilt_kernel_rev until a matching kernel_pixel
+       tag (`<prior>-muzel` or legacy `<prior>`) is found.
     3. Fail-Closed if none exists — NEVER guess using `<= stable_ver`.
     """
-    exact_sha = deref_tag_sha("GrapheneOS/kernel_pixel", frankel_stable, allow_404=True)
-    if exact_sha:
-        return frankel_stable, exact_sha, "exact"
+    direct = resolve_kernel_pixel_tag(frankel_stable)
+    if direct:
+        return direct[0], direct[1], "exact"
 
     for prior_tag in list_prior_manifest_tags(frankel_stable, limit=10):
         prior_rev = fetch_manifest_laguna_rev(prior_tag, allow_404=True)
@@ -492,14 +517,15 @@ def resolve_kernel_via_manifest(
         if prior_rev != prebuilt_kernel_rev:
             # Walked past the kernel boundary; older releases use a different kernel
             break
-        prior_kp_sha = deref_tag_sha("GrapheneOS/kernel_pixel", prior_tag, allow_404=True)
-        if prior_kp_sha:
-            return prior_tag, prior_kp_sha, "manifest-matched"
+        prior_resolved = resolve_kernel_pixel_tag(prior_tag)
+        if prior_resolved:
+            return prior_resolved[0], prior_resolved[1], "manifest-matched"
 
     raise RuntimeError(
-        f"Fail-Closed: GrapheneOS/kernel_pixel has no exact tag for frankel-stable={frankel_stable} "
+        f"Fail-Closed: GrapheneOS/kernel_pixel has no exact tag ({frankel_stable}-muzel or {frankel_stable}) "
+        f"for frankel-stable={frankel_stable} "
         f"and no prior platform_manifest tag sharing {LAGUNA_KERNEL_PROJECT}={prebuilt_kernel_rev} "
-        "has a kernel_pixel tag. Verify upstream manually and trigger via workflow_dispatch."
+        "has a matching kernel_pixel tag. Verify upstream manually and trigger via workflow_dispatch."
     )
 
 
@@ -606,20 +632,29 @@ def main() -> int:
     ksu_latest_release = fetch_latest_ksu_release()
 
     if input_tag:
-        if not TAG_RE.match(input_tag):
+        if not KERNEL_PIXEL_TAG_RE.fullmatch(input_tag):
             raise SystemExit(f"ERROR: Invalid kernel_pixel_tag: {input_tag!r}")
-        frankel_stable = input_tag
-        kernel_pixel_tag = input_tag
-        kernel_pixel_sha = deref_tag_sha("GrapheneOS/kernel_pixel", kernel_pixel_tag)
-        if not kernel_pixel_sha:
-            raise SystemExit(f"ERROR: Tag {kernel_pixel_tag} not found in GrapheneOS/kernel_pixel")
+        os_ver = input_tag[:10]
+        frankel_stable = os_ver
+        if input_tag.endswith("-muzel"):
+            kernel_pixel_tag = input_tag
+            kernel_pixel_sha = deref_tag_sha("GrapheneOS/kernel_pixel", kernel_pixel_tag, allow_404=True)
+            if not kernel_pixel_sha:
+                raise SystemExit(f"ERROR: Tag {kernel_pixel_tag} not found in GrapheneOS/kernel_pixel")
+        else:
+            resolved = resolve_kernel_pixel_tag(os_ver)
+            if not resolved:
+                raise SystemExit(
+                    f"ERROR: Tag {os_ver}-muzel or {os_ver} not found in GrapheneOS/kernel_pixel"
+                )
+            kernel_pixel_tag, kernel_pixel_sha = resolved
         if input_sha and input_sha != kernel_pixel_sha:
             raise SystemExit(
                 f"ERROR: Provided kernel_pixel_sha ({input_sha}) != actual tag SHA ({kernel_pixel_sha})"
             )
-        prebuilt_kernel_rev = fetch_manifest_laguna_rev(input_tag, allow_404=True) or "manual"
+        prebuilt_kernel_rev = fetch_manifest_laguna_rev(os_ver, allow_404=True) or "manual"
         kernel_source_mode = "manual"
-        release_tag = f"muzel-{kernel_pixel_tag}-ksu-{ksu_version}-{scripts_sha8}"
+        release_tag = format_release_tag(kernel_pixel_tag, ksu_version, scripts_sha8)
 
         if force_build:
             should_build = True
@@ -635,14 +670,14 @@ def main() -> int:
         prebuilt_kernel_rev = fetch_manifest_laguna_rev(frankel_stable)
         assert prebuilt_kernel_rev is not None
 
-        # Fast-path: if exact kernel_pixel tag does not exist and an existing Release
-        # already built this exact laguna-kernels_6.18 SHA + KSU + scripts, skip cleanly.
-        exact_sha = deref_tag_sha("GrapheneOS/kernel_pixel", frankel_stable, allow_404=True)
-        if exact_sha:
-            kernel_pixel_tag = frankel_stable
-            kernel_pixel_sha = exact_sha
+        # Fast-path: if exact kernel_pixel tag (`<ver>-muzel` or legacy `<ver>`) does not
+        # exist and an existing Release already built this exact laguna-kernels_6.18 SHA
+        # + KSU + scripts, skip cleanly.
+        direct = resolve_kernel_pixel_tag(frankel_stable)
+        if direct:
+            kernel_pixel_tag, kernel_pixel_sha = direct
             kernel_source_mode = "exact"
-            release_tag = f"muzel-{kernel_pixel_tag}-ksu-{ksu_version}-{scripts_sha8}"
+            release_tag = format_release_tag(kernel_pixel_tag, ksu_version, scripts_sha8)
             if force_build:
                 should_build = True
                 reason = "force_build=true requested"
@@ -671,7 +706,7 @@ def main() -> int:
                 kernel_pixel_tag, kernel_pixel_sha, kernel_source_mode = resolve_kernel_via_manifest(
                     frankel_stable, prebuilt_kernel_rev
                 )
-                release_tag = f"muzel-{kernel_pixel_tag}-ksu-{ksu_version}-{scripts_sha8}"
+                release_tag = format_release_tag(kernel_pixel_tag, ksu_version, scripts_sha8)
                 if force_build:
                     should_build = True
                     reason = f"force_build=true requested ({kernel_source_mode})"

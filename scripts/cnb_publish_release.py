@@ -56,7 +56,7 @@ WHITELIST = (
 PRIVATE_KEY_SUFFIXES = (".pem", ".key", ".pk8", ".p12", ".jks", ".keystore")
 TAG_SAFE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-KP_TAG_RE = re.compile(r"^[0-9]{10}$")
+KP_TAG_RE = re.compile(r"^[0-9]{10}(?:-muzel)?$")
 KSU_VER_RE = re.compile(r"^[0-9]+$")
 # target_commitish: a 40-hex commit or a branch name. Reject leading '-', '..'
 # traversal and any shell/JSON-unsafe char (defense in depth; value goes in a JSON
@@ -99,8 +99,8 @@ def derive_tag(build_info: dict) -> str:
         fail("BUILD_INFO.txt 缺少 kernel_release，无法派生 Release tag")
     if ".." in release or not TAG_SAFE_RE.match(release) or len(release) > 60:
         fail(f"kernel_release 非法（含危险字符或过长），拒绝派生 tag：{release!r}")
-    if not KP_TAG_RE.match(kp_tag):
-        fail(f"BUILD_INFO.txt kernel_pixel_tag 非法（需 10 位数字）：{kp_tag!r}")
+    if not KP_TAG_RE.fullmatch(kp_tag):
+        fail(f"BUILD_INFO.txt kernel_pixel_tag 非法（需 10 位数字或 <10位数字>-muzel）：{kp_tag!r}")
     if not re.match(r"^[0-9a-f]{40}$", kp_sha):
         fail(f"BUILD_INFO.txt kernel_pixel_sha 非法（需 40 位十六进制）：{kp_sha!r}")
     if not KSU_VER_RE.match(ksu_ver) or int(ksu_ver) < 30000:
